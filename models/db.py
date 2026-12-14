@@ -26,6 +26,11 @@ DEFAULT_DB_PATH = LOCAL_STORAGE_PATH / "dashboard.db"
 _NAMED_PARAMETER = re.compile(r"(?<!:):([A-Za-z_][A-Za-z0-9_]*)")
 
 
+def _ensure_database_enabled() -> None:
+    if os.getenv("APP_FILES_ONLY") == "1":
+        raise RuntimeError("Accès base interdit dans l'application hors DB.")
+
+
 def _normalize_parameters(args):
     """Convertit les mappings SQLite en paramètres positionnels libSQL."""
     if len(args) < 2 or not isinstance(args[1], Mapping):
@@ -246,6 +251,7 @@ def get_db_path() -> Path:
 def get_remote_connection() -> Optional[_LibsqlConnection]:
     """Retourne une connexion explicite vers Turso distant (pour la synchronisation).
     N'est pas limitée par USE_LOCAL_STORAGE."""
+    _ensure_database_enabled()
     url = get_config_value("LIBSQL_URL") or get_config_value("TURSO_DATABASE_URL")
     token = get_config_value("LIBSQL_AUTH_TOKEN") or get_config_value("TURSO_AUTH_TOKEN")
     if not url or not token or libsql is None:
@@ -288,6 +294,7 @@ def get_connection(db_path: Optional[str | Path] = None) -> sqlite3.Connection:
     correctif, une base ancienne ne voit jamais ces tables tant qu'une
     ingestion complète n'est pas relancée manuellement.
     """
+    _ensure_database_enabled()
     if db_path is None:
         db_path = get_db_path()
 
@@ -348,6 +355,7 @@ def _make_read_connection(db_path: Optional[str | Path] = None) -> sqlite3.Conne
     """Connexion lecture seule optimisée (WAL, check_same_thread=False).
     N'applique PAS le schéma — uniquement pour les vues.
     Bascule automatiquement sur SQLite local en cas d'indisponibilité réseau."""
+    _ensure_database_enabled()
     if db_path is None:
         db_path = get_db_path()
 

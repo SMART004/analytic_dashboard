@@ -148,6 +148,7 @@ from pages.user_management import show_user_management
 from pages.variations_hvc import render_oos_variation
 from pages.oos import show_oos_hvc
 from pages.relationship_map import show_relationship_map
+from views.geo_meteo_view import render_geo_meteo_page as show_geo_meteo
 
 # ── 1. Initialisation de la table Utilisateurs (si inexistante) ────────────────
 init_user_table()
@@ -219,6 +220,12 @@ ALL_NAVIGATION_ITEMS = [
         "icon": "graph-up-arrow",
         "permission": "oos_analysis",
         "handler": render_oos_variation,
+    },
+    {
+        "label": "Géo & Météo Distribution",
+        "icon": "geo-alt-fill",
+        "permission": "geo_meteo",
+        "handler": show_geo_meteo,
     },
     {
         "label": "Settings",

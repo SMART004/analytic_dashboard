@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
@@ -280,11 +280,30 @@ def _parse_date(value: Any) -> date | None:
     return parsed.date()
 
 
+def _format_date_val(val: Any) -> str | None:
+    if val is None or pd.isna(val):
+        return None
+    if isinstance(val, (datetime, date)):
+        return val.strftime("%Y-%m-%d")
+    try:
+        ts = pd.to_datetime(val, errors="coerce")
+        if pd.isna(ts):
+            return None
+        return ts.strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
 def _date_range_to_strings(selected_dates: Any) -> tuple[str | None, str | None]:
-    if isinstance(selected_dates, tuple) and len(selected_dates) == 2:
-        start, end = selected_dates
-    elif selected_dates:
-        start = end = selected_dates
-    else:
+    if not selected_dates:
         return None, None
-    return pd.to_datetime(start).date().isoformat(), pd.to_datetime(end).date().isoformat()
+    if isinstance(selected_dates, (tuple, list)):
+        if len(selected_dates) == 0:
+            return None, None
+        if len(selected_dates) == 1:
+            start = end = selected_dates[0]
+        else:
+            start, end = selected_dates[0], selected_dates[1]
+    else:
+        start = end = selected_dates
+    return _format_date_val(start), _format_date_val(end)

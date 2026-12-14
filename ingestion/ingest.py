@@ -239,8 +239,39 @@ def ingest_referentiel_pos(conn: sqlite3.Connection):
         if rows_new_sites:
             cursor.executemany(sql_site_ignore, rows_new_sites)
         if rows_pos:
-            cursor.executemany(sql_pos, rows_pos)
-            total_inserted += len(rows_pos)
+            # Conserver les cibles (day_target, oos_target) déjà présentes en base avant nettoyage
+            existing_targets = {}
+            for r_t in cursor.execute(
+                "SELECT agent_msisdn, MAX(day_target), MAX(oos_target) FROM referentiel_pos GROUP BY agent_msisdn"
+            ).fetchall():
+                existing_targets[r_t[0]] = (float(r_t[1] or 0.0), float(r_t[2] or 0.0))
+
+            # Supprimer les anciennes lignes de ce source_master qui ne sont plus dans le fichier actuel,
+            # ainsi que les doublons du même MSISDN dans un autre master (migration Centre II <-> Centre III)
+            cursor.execute("DELETE FROM referentiel_pos WHERE source_master = ?", (folder_name,))
+            active_msisdns = list({r[0] for r in rows_pos})
+            batch_sz = 900
+            for i in range(0, len(active_msisdns), batch_sz):
+                chunk = active_msisdns[i : i + batch_sz]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor.execute(
+                    f"DELETE FROM referentiel_pos WHERE agent_msisdn IN ({placeholders}) AND source_master IN ('maitre_pos', 'maitre_pos_III')",
+                    chunk,
+                )
+
+            # Réinjecter les cibles existantes si le fichier maître n'en fournit pas (> 0)
+            enriched_rows_pos = []
+            for r_p in rows_pos:
+                msisdn_p = r_p[0]
+                dt_val, ot_val = r_p[9], r_p[10]
+                if (dt_val == 0.0 or ot_val == 0.0) and msisdn_p in existing_targets:
+                    old_dt, old_ot = existing_targets[msisdn_p]
+                    dt_val = dt_val if dt_val > 0.0 else old_dt
+                    ot_val = ot_val if ot_val > 0.0 else old_ot
+                enriched_rows_pos.append((*r_p[:9], dt_val, ot_val))
+
+            cursor.executemany(sql_pos, enriched_rows_pos)
+            total_inserted += len(enriched_rows_pos)
 
     # Auto-application des cibles POS si le fichier existe
     try:

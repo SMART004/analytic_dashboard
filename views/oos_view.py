@@ -54,7 +54,11 @@ from controllers.oos_controller import (
     inject_into_listing_oos,
     get_oos_full_dataset,
     compute_commercial_ranking,
-    compute_frequently_oos_metrics
+    compute_frequently_oos_metrics,
+    compute_coverage,
+    compute_worst_sites_ranking,
+    compute_night_pos_overview,
+    export_ranking_to_excel_by_zone
 )
 from ingestion.upload_sync import sync_oos_to_sqlite, sync_hvc_variation_to_sqlite
 from services.export_service import to_csv, to_excel, to_grouped_zip, to_image
@@ -306,8 +310,8 @@ def _render_tx_to_oos_tab() -> None:
 
     if not files:
         # Nettoyer l'état si l'utilisateur retire les fichiers
-        if "last_tx_oos_result" in st.session_state:
-            del st.session_state["last_tx_oos_result"]
+        st.session_state.pop("last_tx_oos_result", None)
+        st.session_state.pop("last_processed_tx_files", None)
         st.info("Chargez un ou plusieurs fichiers de transactions.")
         return
 
@@ -359,6 +363,22 @@ def _render_tx_to_oos_tab() -> None:
                         "diag": diag,
                         "files_count": len(files),
                     }
+
+                    # Mise à jour automatique de la plage de dates pour englober le nouveau snapshot
+                    new_date = snapshot_ts.date()
+                    cur_dates = st.session_state.get("ohv_dates")
+                    if isinstance(cur_dates, (tuple, list)) and len(cur_dates) == 2:
+                        s_d = min(cur_dates[0], new_date) if cur_dates[0] else new_date
+                        e_d = max(cur_dates[1], new_date) if cur_dates[1] else new_date
+                        st.session_state["ohv_dates_pending"] = (s_d, e_d)
+                    elif isinstance(cur_dates, (tuple, list)) and len(cur_dates) == 1:
+                        st.session_state["ohv_dates_pending"] = (cur_dates[0], new_date)
+                    else:
+                        st.session_state["ohv_dates_pending"] = None
+                    st.session_state.pop("oos_snapshot", None)
+
+                    # Rerun immédiat pour mettre à jour la page complète (KPIs, filtres, Listing OOS)
+                    st.rerun()
 
             except Exception as e:
                 st.session_state["last_tx_oos_result"] = {
@@ -511,7 +531,7 @@ def render_reset_oos_button():
 # Layout et filtres
 # ---------------------------------------------------------------------------
 
-def _render_layout(options: dict):
+def _render_layout(options: dict, offline: bool = False):
     """Filtres communs en haut, puis onglets."""
     st.markdown("### Filtres")
 
@@ -530,6 +550,13 @@ def _render_layout(options: dict):
     c0, c1, c2, c3, c4, c5, c6 = st.columns([1.8, 1.2, 1.2, 1.2, 1.2, 1.2, 1.4])
 
     with c0:
+        if "ohv_dates_pending" in st.session_state:
+            pending_dates = st.session_state.pop("ohv_dates_pending")
+            if pending_dates is None:
+                st.session_state.pop("ohv_dates", None)
+            else:
+                st.session_state["ohv_dates"] = pending_dates
+
         dates_selected = st.date_input(
             "Plage de dates",
             value=(default_start, max_d),
@@ -562,13 +589,18 @@ def _render_layout(options: dict):
     with c6:
         hour_range = st.slider("Plage horaire", 0, 23, (0, 23), key="ohv_hour")
 
-    tab_listing, tab_variation, tab_tx, tab_upload, tab_priorisation = st.tabs([
-        "Listing OOS",
-        "Variations HVC",
-        "Transactions → OOS",
-        "Upload / Sync",
-        "Priorisation Float"
-    ])
+    if offline:
+        tab_listing, tab_variation, tab_tx = st.tabs([
+            "Listing OOS", "Variations HVC", "Transactions → OOS"
+        ])
+    else:
+        tab_listing, tab_variation, tab_tx, tab_upload, tab_priorisation = st.tabs([
+            "Listing OOS",
+            "Variations HVC",
+            "Transactions → OOS",
+            "Upload / Sync",
+            "Priorisation Float"
+        ])
 
     filters = OosHvcFilters(
         zone=zone, territory=territory, cluster=cluster, zone_sa=zone_sa,
@@ -576,6 +608,8 @@ def _render_layout(options: dict):
         date_start=date_start, date_end=date_end,
         hour_min=hour_range[0], hour_max=hour_range[1],
     )
+    if offline:
+        return filters, tab_listing, tab_variation, tab_tx
     return filters, tab_listing, tab_variation, tab_tx, tab_upload, tab_priorisation
 
 
@@ -637,6 +671,24 @@ def _render_global_status_bar(kpis: OosKpis) -> None:
 # Composants UI — Classement Commerciaux & POS Fréquemment en Rupture
 # ---------------------------------------------------------------------------
 
+def _day_stock_cell_color(val: Any) -> str:
+    """Coloration de Day_Stock selon les seuils:
+    - 0.0 à 0.8 : Rouge (#ffd6d6)
+    - > 0.8 à 0.9 : Jaune (#fff3bf)
+    - > 0.9 : Vert (#d8f3dc)
+    """
+    try:
+        v = float(val)
+        if v <= 0.8:
+            return "background-color: #ffd6d6; color: #9c0006; font-weight: bold;"
+        elif v <= 0.9:
+            return "background-color: #fff3bf; color: #7d6608; font-weight: bold;"
+        else:
+            return "background-color: #d8f3dc; color: #155724; font-weight: bold;"
+    except (ValueError, TypeError):
+        return ""
+
+
 def _build_commercial_ranking_chart(df_ranking: pd.DataFrame) -> go.Figure:
     """Graphique à barres horizontales du Top 10 des commerciaux par Score Final.
     Badges / codes couleurs:
@@ -685,8 +737,9 @@ def _build_commercial_ranking_chart(df_ranking: pd.DataFrame) -> go.Figure:
 def _render_commercial_ranking_section(df_full: pd.DataFrame) -> None:
     st.markdown("### 🏆 Classement des Commerciaux")
     st.caption(
-        "Le **Score Final (/100)** évalue la performance du commercial selon son **Taux de Résolution OOS** "
-        "(70 pts max) et sa **Fréquence Moyenne d'OOS par POS** (Bonus Stabilité 30 pts max)."
+        "Évaluation complète de la performance commerciale : suivi du portefeuille, POS sains restants, "
+        "nouveaux POS, récurrence, les 3 pires POS, résolutions effectives et Score Final (/100). "
+        "Les rangs sont recalculés séparément par territoire et par Zone SA."
     )
 
     df_ranking = compute_commercial_ranking(df_full)
@@ -695,48 +748,208 @@ def _render_commercial_ranking_section(df_full: pd.DataFrame) -> None:
         st.info("Aucune donnée disponible pour établir le classement des commerciaux.")
         return
 
-    c_chart, c_table = st.columns([1.2, 1.8])
-
+    c_chart, c_kpi = st.columns([1.5, 1.0])
     with c_chart:
         fig_ranking = _build_commercial_ranking_chart(df_ranking)
         st.plotly_chart(fig_ranking, use_container_width=True)
         st.caption("🟢 **Vert (>= 80)**: Excellent | 🟠 **Orange (50-79)**: Moyen | 🔴 **Rouge (< 50)**: À améliorer")
+    with c_kpi:
+        st.markdown("##### 📌 Synthèse Force de Vente")
+        total_ccials = len(df_ranking)
+        score_moyen = df_ranking["Score Final (/100)"].mean() if "Score Final (/100)" in df_ranking.columns else 0.0
+        tot_portefeuille = int(df_ranking["Portefeuille Total"].sum()) if "Portefeuille Total" in df_ranking.columns else 0
+        tot_sains = int(df_ranking["POS Sains (Période)"].sum()) if "POS Sains (Période)" in df_ranking.columns else 0
+        tot_actuels = int(df_ranking["POS Rupture Actuelle"].sum()) if "POS Rupture Actuelle" in df_ranking.columns else 0
+        tot_nouveaux = int(df_ranking["Nouveaux POS"].sum()) if "Nouveaux POS" in df_ranking.columns else 0
+        tot_redondants = int(df_ranking["POS Redondants"].sum()) if "POS Redondants" in df_ranking.columns else 0
 
-    with c_table:
-        st.markdown("#### Table du Classement")
+        st.metric("Score Moyen Force de Vente", f"{score_moyen:.1f} / 100")
+        st.metric("Commerciaux Actifs", f"{total_ccials}")
+        st.caption(
+            f"💼 Portefeuille Global : **{tot_portefeuille:,} POS** | "
+            f"✅ Sains (Période) : **{tot_sains:,}** | "
+            f"⚡ En Rupture Actuelle : **{tot_actuels:,}** | "
+            f"🆕 Nouveaux OOS : **{tot_nouveaux:,}** | "
+            f"🔁 Redondants : **{tot_redondants:,}**"
+        )
 
-        def _style_score(val):
-            try:
-                v = float(val)
-                if v >= 80:
-                    return "background-color: #d4edda; color: #155724; font-weight: bold;"
-                elif v >= 50:
-                    return "background-color: #fff3cd; color: #856404; font-weight: bold;"
-                else:
-                    return "background-color: #f8d7da; color: #721c24; font-weight: bold;"
-            except Exception:
-                return ""
+    st.markdown("#### 📋 Détail du Classement des Commerciaux")
 
-        styled = df_ranking.style.map(_style_score, subset=["Score Final (/100)"])
-        st.dataframe(styled, width="stretch", hide_index=True, height=350)
+    c_f1, c_f2 = st.columns(2)
+    with c_f1:
+        terr_opts = ["Tous"] + sorted([t for t in df_ranking["Territoire Commercial"].dropna().unique() if t not in ("N/A", "Inconnu", "")])
+        sel_terr = st.selectbox("Filtrer par Territoire Commercial :", terr_opts, index=0, key="ranking_terr_filter")
+    with c_f2:
+        sa_opts = ["Toutes"] + sorted([s for s in df_ranking["Zone SA Commercial"].dropna().unique() if s not in ("N/A", "Inconnu", "")])
+        sel_sa = st.selectbox("Filtrer par Zone SA Commercial :", sa_opts, index=0, key="ranking_sa_filter")
 
-        c1, c2 = st.columns(2)
-        with c1:
-            st.download_button(
-                "📄 CSV Ranking",
-                to_csv(df_ranking),
-                "classement_commerciaux_oos.csv",
-                "text/csv",
-                key="btn_exp_ranking_csv",
-            )
-        with c2:
-            st.download_button(
-                "📊 Excel Ranking",
-                to_excel(df_ranking, sheet_name="Ranking Commerciaux"),
-                "classement_commerciaux_oos.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="btn_exp_ranking_xlsx",
-            )
+    df_display = df_ranking.copy()
+    if sel_terr != "Tous":
+        df_display = df_display[df_display["Territoire Commercial"] == sel_terr].reset_index(drop=True)
+    if sel_sa != "Toutes":
+        df_display = df_display[df_display["Zone SA Commercial"] == sel_sa].reset_index(drop=True)
+
+    if sel_terr != "Tous":
+        df_display = df_display.sort_values(["Score Final (/100)", "Total POS Accumulés"], ascending=[False, False]).reset_index(drop=True)
+    elif sel_sa != "Toutes":
+        df_display = df_display.sort_values(["Score Final (/100)", "Total POS Accumulés"], ascending=[False, False]).reset_index(drop=True)
+    else:
+        df_display = df_display.sort_values(
+            ["Territoire Commercial", "Score Final (/100)", "Total POS Accumulés"],
+            ascending=[True, False, False],
+            kind="stable",
+        ).reset_index(drop=True)
+    df_display = df_display.drop(columns=["Rang"], errors="ignore")
+
+    # Indicateurs visuels et colorations conditionnelles sur les colonnes clés
+    def _style_score(val):
+        try:
+            v = float(val)
+            if v >= 80: return "background-color: #d4edda; color: #155724; font-weight: bold;"
+            elif v >= 50: return "background-color: #fff3cd; color: #856404; font-weight: bold;"
+            else: return "background-color: #f8d7da; color: #721c24; font-weight: bold;"
+        except Exception: return ""
+
+    def _style_rupture(val):
+        try:
+            v = int(val)
+            if v > 0: return "background-color: #f8d7da; color: #721c24; font-weight: bold;"
+            return "background-color: #d4edda; color: #155724;"
+        except Exception: return ""
+
+    def _style_sains(val):
+        try:
+            v = int(val)
+            if v > 0: return "background-color: #d4edda; color: #155724; font-weight: bold;"
+            return ""
+        except Exception: return ""
+
+    def _style_resolution(val):
+        try:
+            v = float(val)
+            if v >= 70: return "background-color: #d4edda; color: #155724; font-weight: bold;"
+            elif v < 40: return "background-color: #f8d7da; color: #721c24; font-weight: bold;"
+            return "background-color: #fff3cd; color: #856404;"
+        except Exception: return ""
+
+    def _style_redondants(val):
+        try:
+            v = int(val)
+            if v >= 2: return "background-color: #f8d7da; color: #721c24; font-weight: bold;"
+            elif v == 1: return "background-color: #fff3cd; color: #856404;"
+            return ""
+        except Exception: return ""
+
+    def _style_local_rank(val):
+        rank = str(val)
+        if "🥇" in rank: return "background-color: #fff3cd; color: #856404; font-weight: bold;"
+        if "🥈" in rank: return "background-color: #e2e8f0; color: #334155; font-weight: bold;"
+        if "🥉" in rank: return "background-color: #fce4d6; color: #9a3412; font-weight: bold;"
+        return ""
+
+    styled = (
+        df_display.style
+        .map(_style_score, subset=["Score Final (/100)"])
+        .map(_style_rupture, subset=["POS Rupture Actuelle"])
+        .map(_style_sains, subset=["POS Sains (Période)"])
+        .map(_style_resolution, subset=["Taux Résolution (%)"])
+        .map(_style_redondants, subset=["POS Redondants"])
+        .map(_style_local_rank, subset=["Rang Territoire", "Rang Zone SA"])
+    )
+    st.dataframe(styled, use_container_width=True, hide_index=True, height=450)
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.download_button(
+            "📄 CSV Ranking Commerciaux",
+            to_csv(df_display),
+            "classement_commerciaux_oos.csv",
+            "text/csv",
+            key="btn_exp_ranking_csv",
+            help="Rangs indépendants par territoire et par Zone SA."
+        )
+    with c2:
+        st.download_button(
+            "📊 Excel — vue complète (rangs locaux)",
+            to_excel(df_display, sheet_name="Ranking Commerciaux"),
+            "classement_commerciaux_oos.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="btn_exp_ranking_xlsx",
+            help="Classeur avec les rangs par territoire et par Zone SA, sans rang global continu."
+        )
+    with c3:
+        st.download_button(
+            "📑 Excel (par Territoire & Zone SA)",
+            export_ranking_to_excel_by_zone(df_ranking),
+            "classement_commerciaux_par_territoire_sa.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="btn_exp_ranking_by_zone_xlsx",
+            help="Classeur Excel multi-onglets ventilé par Territoire Commercial."
+        )
+
+
+def _render_worst_sites_section(df_full: pd.DataFrame, ref_df: pd.DataFrame, filters: OosHvcFilters) -> None:
+    st.markdown("---")
+    st.markdown("### 📡 Analyse des Pires Sites en Rupture (Intra-Cluster & Réseau)")
+    st.caption(
+        "Cartographie des sites sous forte tension : classement de chaque site dans son cluster, "
+        "taux de pénétration OOS et déficit estimé de liquidité."
+    )
+
+    sites_df = compute_worst_sites_ranking(df_full, ref_df, filters)
+    if sites_df.empty:
+        st.info("Aucun site sous tension identifié pour ces filtres.")
+        return
+
+    c_top, c_search = st.columns([1.5, 2])
+    with c_top:
+        top_opt = st.selectbox(
+            "Afficher les pires sites :",
+            ["Top 15", "Top 30", "Top 50", "Tous"],
+            index=0,
+            key="worst_sites_top_selector"
+        )
+    with c_search:
+        clusters_available = ["Tous"] + sorted([c for c in sites_df["Cluster"].dropna().unique() if c not in ("N/A", "Inconnu", "")])
+        sel_cluster = st.selectbox("Filtrer par Cluster :", clusters_available, index=0, key="worst_sites_cluster_filter")
+
+    filtered_sites = sites_df.copy()
+    if sel_cluster != "Tous":
+        filtered_sites = filtered_sites[filtered_sites["Cluster"] == sel_cluster]
+
+    limit_map = {"Top 15": 15, "Top 30": 30, "Top 50": 50, "Tous": len(filtered_sites)}
+    lim = limit_map.get(top_opt, len(filtered_sites))
+    display_sites = filtered_sites.head(lim).reset_index(drop=True)
+
+    display_formatted = display_sites.copy()
+    if "Déficit Float Estimé" in display_formatted.columns:
+        display_formatted["Déficit Float Estimé"] = display_formatted["Déficit Float Estimé"].apply(
+            lambda v: f"{int(v):,} FCFA".replace(",", " ") if pd.notna(v) else "0 FCFA"
+        )
+
+    styled_sites = (
+        display_formatted.style
+            .map(_oos_cell_color, subset=["Taux OOS Site (%)"])
+    )
+    st.dataframe(styled_sites, use_container_width=True, hide_index=True, height=420)
+
+    c_csv, c_xlsx = st.columns(2)
+    with c_csv:
+        st.download_button(
+            "📄 CSV Pires Sites",
+            to_csv(display_sites),
+            "pires_sites_oos.csv",
+            "text/csv",
+            key="btn_exp_worst_sites_csv"
+        )
+    with c_xlsx:
+        st.download_button(
+            "📊 Excel Pires Sites",
+            to_excel(display_sites, sheet_name="Pires Sites OOS"),
+            "pires_sites_oos.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="btn_exp_worst_sites_xlsx"
+        )
 
 
 def _render_frequently_oos_section(df_full: pd.DataFrame) -> None:
@@ -833,27 +1046,262 @@ def _render_frequently_oos_section(df_full: pd.DataFrame) -> None:
         "Commercial Attribué": "Ccial en charge"
     })
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2 = st.columns(2)
     with c1:
         st.markdown(generate_download_link("📄 CSV OOS Frequently", to_csv(df_freq), "pos_frequently_oos.csv", "text/csv"), unsafe_allow_html=True)
     with c2:
         st.markdown(generate_download_link("📊 Excel OOS Frequently", to_excel(df_freq, sheet_name="POS Frequently OOS"), "pos_frequently_oos.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), unsafe_allow_html=True)
-    with c3:
-        zip_cluster = _export_images_by_cluster_zip(df_export, cluster_col="Cluster")
-        if zip_cluster:
-            st.markdown(generate_download_link("📸 ZIP par Cluster", zip_cluster, "frequently_oos_par_cluster.zip", "application/zip"), unsafe_allow_html=True)
-        else:
-            st.caption("Pas d'image par cluster")
-    with c4:
-        df_etoudi = df_export[df_export.get("Territory", "").str.upper() == "YAOUNDE ETOUDI"] if "Territory" in df_export.columns else pd.DataFrame()
-        if not df_etoudi.empty:
-            zip_etoudi = _export_images_by_commercial_zip(df_etoudi, ccial_col="Ccial en charge")
-            if zip_etoudi:
-                st.markdown(generate_download_link("📸 ETOUDI par Ccial (ZIP)", zip_etoudi, "frequently_oos_etoudi_par_ccial.zip", "application/zip"), unsafe_allow_html=True)
-            else:
-                st.caption("Erreur export Etoudi")
-        else:
-            st.caption("Pas de données Etoudi")
+
+    with st.expander("📸 Fiches images haute résolution (Génération ZIP à la demande)", expanded=False):
+        st.caption("💡 Pour accélérer l'affichage de la page, les archives ZIP d'images sont générées uniquement sur demande.")
+        cz1, cz2 = st.columns(2)
+        with cz1:
+            if st.button("🖼️ Générer ZIP par Cluster", key="btn_gen_zip_cluster"):
+                with st.spinner("Génération des images par Cluster en cours..."):
+                    zip_cluster = _export_images_by_cluster_zip(df_export, cluster_col="Cluster")
+                    if zip_cluster:
+                        st.markdown(generate_download_link("⬇️ Télécharger ZIP par Cluster", zip_cluster, "frequently_oos_par_cluster.zip", "application/zip"), unsafe_allow_html=True)
+                    else:
+                        st.warning("Aucune image générée pour les clusters.")
+        with cz2:
+            if st.button("🖼️ Générer ZIP ETOUDI par Ccial", key="btn_gen_zip_etoudi"):
+                df_etoudi = df_export[df_export.get("Territory", "").str.upper() == "YAOUNDE ETOUDI"] if "Territory" in df_export.columns else pd.DataFrame()
+                if not df_etoudi.empty:
+                    with st.spinner("Génération des images ETOUDI en cours..."):
+                        zip_etoudi = _export_images_by_commercial_zip(df_etoudi, ccial_col="Ccial en charge")
+                        if zip_etoudi:
+                            st.markdown(generate_download_link("⬇️ Télécharger ZIP ETOUDI par Ccial", zip_etoudi, "frequently_oos_etoudi_par_ccial.zip", "application/zip"), unsafe_allow_html=True)
+                        else:
+                            st.warning("Aucune image générée pour Etoudi.")
+                else:
+                    st.info("Aucune donnée Etoudi disponible.")
+
+
+def _style_night_classification(val: Any) -> str:
+    s = str(val)
+    if "Chronique" in s:
+        return "background-color: #f8d7da; color: #721c24; font-weight: bold;"
+    elif "Récurrent" in s:
+        return "background-color: #fff3cd; color: #856404; font-weight: bold;"
+    elif "Occasionnel" in s:
+        return "background-color: #e2e3e5; color: #383d41; font-weight: bold;"
+    elif "Résilient" in s:
+        return "background-color: #d4edda; color: #155724; font-weight: bold;"
+    return ""
+
+
+def _style_night_rupture_count(val: Any) -> str:
+    try:
+        v = int(val)
+        if v >= 4:
+            return "background-color: #f8d7da; color: #721c24; font-weight: bold;"
+        elif v >= 2:
+            return "background-color: #fff3cd; color: #856404; font-weight: bold;"
+        elif v == 1:
+            return "background-color: #d1ecf1; color: #0c5460;"
+        return "color: #28a745;"
+    except Exception:
+        return ""
+
+
+def _build_night_oos_gauge(taux_oos_night: float) -> go.Figure:
+    fig = go.Figure(go.Indicator(
+        mode="gauge+number",
+        value=float(taux_oos_night),
+        number={"suffix": "%", "valueformat": ".1f", "font": {"size": 30, "color": "#1e293b"}},
+        title={
+            "text": "<b>Taux de Rupture Nocturne</b><br><span style='font-size:0.8em;color:gray'>% OOS constaté la nuit (20h-06h)</span>",
+            "font": {"size": 13}
+        },
+        gauge={
+            "axis": {"range": [0, 100], "ticksuffix": "%", "tickwidth": 1},
+            "bar": {"color": "#dc3545" if taux_oos_night >= 40 else ("#ffc107" if taux_oos_night >= 20 else "#28a745")},
+            "bgcolor": "white",
+            "borderwidth": 1,
+            "bordercolor": "#e2e8f0",
+            "steps": [
+                {"range": [0, 20], "color": "rgba(40, 167, 69, 0.12)"},
+                {"range": [20, 40], "color": "rgba(255, 193, 7, 0.15)"},
+                {"range": [40, 100], "color": "rgba(220, 53, 69, 0.15)"},
+            ],
+            "threshold": {
+                "line": {"color": "#b91c1c", "width": 4},
+                "thickness": 0.8,
+                "value": 40.0
+            }
+        }
+    ))
+    fig.update_layout(
+        height=210,
+        margin=dict(l=20, r=20, t=45, b=15),
+        paper_bgcolor="rgba(0,0,0,0)",
+        font={"family": "sans-serif"}
+    )
+    return fig
+
+
+def _render_night_pos_section(base_filters: OosHvcFilters) -> None:
+    st.markdown("---")
+    st.markdown("### 🌙 Pilotage des POS de Nuit & Tournée Préventive (18h)")
+    st.caption(
+        "Cartographie opérationnelle des points de vente actifs la nuit (20h00 – 06h00). "
+        "Suivi de leur historique de rupture, évaluation du float au petit matin et calage "
+        "d'une tournée de fin de journée (avant 18h00) dédiée à leur approvisionnement préventif."
+    )
+
+    # 1. Filtres interactifs transversaux
+    c_seg, c_class, c_search = st.columns([1.2, 1.2, 2.0])
+    with c_seg:
+        default_idx = 0
+        if base_filters.segment_group:
+            up_s = base_filters.segment_group.upper()
+            if "HVC" in up_s:
+                default_idx = 1
+            elif "MVC" in up_s:
+                default_idx = 2
+            elif "LVC" in up_s:
+                default_idx = 3
+        seg_filter = st.selectbox(
+            "Segment de valeur",
+            ["Tous", "HVC", "MVC", "LVC"],
+            index=default_idx,
+            key="night_oos_seg_sel",
+            help="S'applique de manière cohérente à l'ensemble des requêtes sous-jacentes."
+        )
+
+    with c_class:
+        class_filter = st.selectbox(
+            "Classification Rupture",
+            ["Toutes", "🔴 Chronique", "🟠 Récurrent", "🟡 Occasionnel", "🟢 Résilient"],
+            index=0,
+            key="night_oos_class_sel",
+            help="Chronique (>=4 ruptures/7j), Récurrent (2-3), Occasionnel (1), Résilient (0)."
+        )
+
+    with c_search:
+        search_query = st.text_input(
+            "🔍 Recherche rapide",
+            placeholder="MSISDN, Nom POS, Commercial, CDS, Quartier...",
+            key="night_oos_search_input"
+        ).strip()
+
+    # 2. Récupération des données consolidées et KPIs
+    with st.spinner("Analyse des flux et ruptures nocturnes en cours..."):
+        df_night, kpis = compute_night_pos_overview(base_filters, segment_override=seg_filter)
+
+    if df_night.empty:
+        st.info("Aucune donnée d'activité nocturne disponible pour les filtres sélectionnés.")
+        return
+
+    # 3. Indicateurs synthétiques (Jauge + KPI Cards)
+    c_gauge, c_kpi = st.columns([1.3, 2.0])
+    with c_gauge:
+        fig_g = _build_night_oos_gauge(kpis.get("taux_oos_night", 0.0))
+        st.plotly_chart(fig_g, use_container_width=True)
+        st.caption("🟢 **Vert (< 20%)**: Maîtrisé | 🟠 **Jaune (20-40%)**: Surveillance | 🔴 **Rouge (>= 40%)**: Alerte Nuit")
+
+    with c_kpi:
+        st.markdown("##### 📌 Synthèse Force de Vente & Activité Nocturne")
+        k1, k2 = st.columns(2)
+        with k1:
+            st.metric(
+                label="🌙 Taux POS de Nuit",
+                value=f"{kpis.get('taux_night_pos', 0.0):.1f}%",
+                help=f"{kpis.get('nb_night_pos', 0):,} POS actifs sur un parc total de {kpis.get('total_parc', 0):,} POS filtrés."
+            )
+            st.metric(
+                label="📱 Parc Total Filtré",
+                value=f"{kpis.get('total_parc', 0):,} POS",
+                help=f"Nombre total de POS dans le référentiel pour le segment '{seg_filter}'."
+            )
+        with k2:
+            st.metric(
+                label="⚠️ POS Nuit en Rupture",
+                value=f"{kpis.get('nb_oos_night', 0):,} POS",
+                help=f"{kpis.get('taux_oos_night', 0.0):.1f}% des POS actifs de nuit ont subi au moins 1 rupture."
+            )
+            st.metric(
+                label="💰 Volume Nocturne Global",
+                value=f"{kpis.get('vol_total_night', 0):,.0f} FCFA",
+                help="Cumul des transactions enregistrées entre 20h00 et 06h00."
+            )
+
+    # 4. Filtrage dynamique local
+    df_filtered = df_night.copy()
+    if class_filter != "Toutes":
+        df_filtered = df_filtered[df_filtered["Classification"] == class_filter]
+
+    if search_query:
+        sq = search_query.lower()
+        mask = (
+            df_filtered["MSISDN"].astype(str).str.lower().str.contains(sq) |
+            df_filtered["Nom POS"].astype(str).str.lower().str.contains(sq) |
+            df_filtered["Commercial en charge"].astype(str).str.lower().str.contains(sq) |
+            df_filtered["Chef de Secteur (CDS)"].astype(str).str.lower().str.contains(sq) |
+            df_filtered["Cluster"].astype(str).str.lower().str.contains(sq) |
+            df_filtered["Quartier"].astype(str).str.lower().str.contains(sq)
+        )
+        df_filtered = df_filtered[mask]
+
+    st.markdown("#### 📋 Tableau Détaillé des POS de Nuit & Historique des Ruptures")
+    if df_filtered.empty:
+        st.warning("Aucun POS ne correspond aux filtres de recherche.")
+    else:
+        # Ordre strict des colonnes selon le cahier des charges
+        cols_order = [
+            "MSISDN", "Nom POS", "Segment", "Territoire", "Cluster", "Quartier",
+            "Volumétrie Nocturne (FCFA)", "Dernière Heure Active", "Solde Float Actuel (FCFA)",
+            "Ruptures Nuit (7j)", "Ruptures Week-end", "Classification",
+            "Commercial en charge", "Chef de Secteur (CDS)"
+        ]
+        cols_present = [c for c in cols_order if c in df_filtered.columns]
+        display_df = df_filtered[cols_present].reset_index(drop=True)
+
+        st.caption(
+            f"📊 **Affichage : {len(display_df):,} POS de nuit** | "
+            f"Segment : **{seg_filter}** | "
+            f"🔴 Chroniques : **{(display_df['Classification'] == '🔴 Chronique').sum():,}** | "
+            f"🟠 Récurrents : **{(display_df['Classification'] == '🟠 Récurrent').sum():,}** | "
+            f"🟡 Occasionnels : **{(display_df['Classification'] == '🟡 Occasionnel').sum():,}** | "
+            f"🟢 Résilients : **{(display_df['Classification'] == '🟢 Résilient').sum():,}**"
+        )
+
+        styled_night = (
+            display_df.style
+            .format({
+                "Volumétrie Nocturne (FCFA)": "{:,.0f}",
+                "Solde Float Actuel (FCFA)": "{:,.0f}",
+                "Ruptures Nuit (7j)": "{:,.0f}",
+                "Ruptures Week-end": "{:,.0f}",
+            })
+            .map(_style_night_classification, subset=["Classification"])
+            .map(_style_night_rupture_count, subset=["Ruptures Nuit (7j)"])
+        )
+        st.dataframe(styled_night, use_container_width=True, hide_index=True, height=520)
+
+        # 5. Export direct CSV & Excel pour tournée 18h
+        st.markdown("##### 🚐 Export Tournée Préventive (Avant 18h00)")
+        st.caption(
+            "Export direct de la liste ciblée des POS de nuit pour permettre aux équipes terrain et aux CDS "
+            "de caler une tournée de fin de journée (avant 18h00) dédiée à leur approvisionnement préventif."
+        )
+        ec1, ec2 = st.columns(2)
+        with ec1:
+            st.download_button(
+                "📄 Télécharger CSV Tournée 18h (pos_de_nuit_oos.csv)",
+                to_csv(display_df),
+                "pos_de_nuit_oos.csv",
+                "text/csv",
+                key="btn_exp_night_oos_csv",
+            )
+        with ec2:
+            st.download_button(
+                "📊 Télécharger Excel Tournée 18h (pos_de_nuit_oos.xlsx)",
+                to_excel(display_df, sheet_name="Tournée 18h POS Nuit"),
+                "pos_de_nuit_oos.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="btn_exp_night_oos_xlsx",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -863,12 +1311,25 @@ def _render_frequently_oos_section(df_full: pd.DataFrame) -> None:
 def _render_listing_tab(listing: OosListingContext, base_filters: OosHvcFilters) -> None:
     # Charge le dataset complet pour la plage temporelle sélectionnée
     df_full = get_oos_full_dataset(base_filters)
+    ref_df = get_all_pos()
 
-    # Section 1 : Classement des Commerciaux (Nouvelle Section demandée)
+    st.caption(
+        "📸 Captures de référence : 9h50 → snapshot 10h, 13h50 → 14h et 17h50 → 18h. "
+        "Le listing OOS ne contient que les POS en rupture : un POS non listé peut être sain, "
+        "donc son absence individuelle de capture ne peut pas être déterminée sans fichier exhaustif de présence."
+    )
+
+    # Section 1 : Classement des Commerciaux
     _render_commercial_ranking_section(df_full)
 
-    # Section 2 : POS Fréquemment en Rupture avec Métriques Avancées & Slicing
+    # Section 2 : Analyse des Pires Sites en Rupture
+    _render_worst_sites_section(df_full, ref_df, base_filters)
+
+    # Section 3 : POS Fréquemment en Rupture avec Métriques Avancées & Slicing
     _render_frequently_oos_section(df_full)
+
+    # Section 4 : Pilotage des POS de Nuit & Tournée Préventive 18h
+    _render_night_pos_section(base_filters)
 
     st.markdown("---")
     st.markdown("### 📸 Détail du Snapshot Instantané & Couverture")
@@ -896,18 +1357,21 @@ def _render_listing_tab(listing: OosListingContext, base_filters: OosHvcFilters)
         st.warning(listing.message or "Aucune donnée OOS pour ce snapshot.")
         return
 
-    # Couverture par cluster
-    if not listing.par_cluster.empty:
-        st.markdown("#### Couverture OOS par cluster")
-        cov_display = listing.par_cluster.rename(columns={
-            "secteur_cluster": "Cluster",
-            "nb_oos": "POS en rupture",
-            "nb_total": "Total referentiel",
-            "taux_oos_pct": "Taux OOS (%)",
-        })
+    # Couverture OOS interactive
+    st.markdown("#### Couverture OOS")
+    cov_level = st.radio(
+        "Niveau de regroupement de la couverture :",
+        ["Cluster", "Zone SA", "Territoire"],
+        horizontal=True,
+        key="oos_cov_level_selector",
+    )
+    cov_df = compute_coverage(listing.table, ref_df, base_filters, group_level=cov_level)
+    if not cov_df.empty:
         st.dataframe(
-            cov_display.style.map(_oos_cell_color, subset=["Taux OOS (%)"]),
-            width="stretch", hide_index=True,
+            cov_df.style
+                .map(_oos_cell_color, subset=["Taux OOS (%)"]),
+            use_container_width=True,
+            hide_index=True,
         )
 
     st.markdown("#### Détail des POS en rupture")
@@ -1860,8 +2324,12 @@ def _render_upload_section() -> None:
                             f"| snapshot : {result.get('snapshot_date')}"
                         )
                 
-                st.cache_data.clear()
-                st.info(f"🎉 Ingestion du lot terminée ! Total : {total_lignes} lignes insérées.")
+                if total_lignes > 0:
+                    st.cache_data.clear()
+                    st.session_state["ohv_dates_pending"] = None
+                    st.session_state.pop("oos_snapshot", None)
+                    st.info(f"🎉 Ingestion du lot terminée ! Total : {total_lignes} lignes insérées.")
+                    st.rerun()
 
     st.markdown("---")
     st.subheader("Upload HVC Variations")

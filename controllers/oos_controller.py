@@ -23,6 +23,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import sqlite3
+import re
+import io
 from typing import Optional
 from datetime import datetime
 
@@ -590,40 +592,109 @@ def _filter_ref(ref_df: pd.DataFrame, filters: OosHvcFilters) -> pd.DataFrame:
     return df
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _compute_cluster_coverage(
+def compute_coverage(
     oos_df: pd.DataFrame,
     ref_df: pd.DataFrame,
     filters: OosHvcFilters,
+    group_level: str = "Cluster",
 ) -> pd.DataFrame:
-    if ref_df.empty or "secteur_cluster" not in ref_df.columns:
-        if ref_df.empty or "quartier" not in ref_df.columns:
-            return pd.DataFrame()
-        cluster_col_ref = "quartier"
-    else:
-        cluster_col_ref = "secteur_cluster"
+    """Calcule la couverture OOS selon le niveau de regroupement (Cluster, Zone SA, Territoire)."""
+    if group_level == "Zone SA":
+        ref_col = next((c for c in ["zone_sa", "sa_incharge", "Zone_SA_Normalisee"] if c in ref_df.columns), None)
+        oos_col = next((c for c in ["zone_sa", "Zone_SA"] if c in oos_df.columns), None)
+        display_col = "Zone SA"
+    elif group_level == "Territoire":
+        ref_col = next((c for c in ["zone_territoire", "territory", "Territoire"] if c in ref_df.columns), None)
+        oos_col = next((c for c in ["territory", "Territory"] if c in oos_df.columns), None)
+        display_col = "Territoire"
+    else:  # Cluster
+        ref_col = next((c for c in ["secteur_cluster", "quartier", "cluster"] if c in ref_df.columns), None)
+        oos_col = next((c for c in ["cluster", "Cluster"] if c in oos_df.columns), None)
+        display_col = "Cluster"
+
+    if ref_df is None or ref_df.empty or not ref_col:
+        return pd.DataFrame()
 
     ref_filtered = _filter_ref(ref_df, filters)
     if ref_filtered.empty:
         return pd.DataFrame()
 
-    ref_lf = pl.from_pandas(ref_filtered).lazy()
-    ref_counts = ref_lf.group_by(cluster_col_ref).len().rename({cluster_col_ref: "secteur_cluster", "len": "nb_total"})
+    ref_clean = ref_filtered.copy()
+    ref_clean[ref_col] = ref_clean[ref_col].astype(str).str.strip()
+    ref_counts = ref_clean.groupby(ref_col).size().reset_index(name="nb_total")
+    ref_counts = ref_counts[~ref_counts[ref_col].isin(["None", "nan", "Inconnu", ""])]
 
-    if oos_df.empty or "cluster" not in oos_df.columns:
-        return ref_counts.with_columns([
-            pl.lit(0).alias("nb_oos"),
-            pl.lit(0.0).alias("taux_oos_pct")
-        ]).collect().to_pandas()
+    if oos_df is None or oos_df.empty:
+        cov = ref_counts.copy()
+        cov["nb_oos"] = 0
+        cov["taux_oos_pct"] = 0.0
+        return cov.rename(columns={
+            ref_col: display_col,
+            "nb_oos": "POS en rupture",
+            "nb_total": "Total referentiel",
+            "taux_oos_pct": "Taux OOS (%)",
+        }).sort_values(display_col).reset_index(drop=True)
 
-    oos_lf = pl.from_pandas(oos_df).lazy()
-    oos_counts = oos_lf.group_by("cluster").agg(pl.col("msisdn").n_unique().alias("nb_oos")).rename({"cluster": "secteur_cluster"})
+    oos_clean = oos_df.copy()
 
-    coverage = ref_counts.join(oos_counts, on="secteur_cluster", how="left").with_columns([
-        pl.col("nb_oos").fill_null(0).cast(pl.Int64),
-        (pl.col("nb_oos").fill_null(0) / pl.col("nb_total").replace(0, None) * 100.0).round(1).fill_null(0.0).alias("taux_oos_pct")
-    ]).sort("taux_oos_pct", descending=True).collect()
+    # Enrichir zone_sa si manquant
+    if group_level == "Zone SA" and (oos_col not in oos_clean.columns or oos_clean[oos_col].isna().all()):
+        r_sa = next((c for c in ["zone_sa", "sa_incharge", "Zone_SA_Normalisee"] if c in ref_filtered.columns), None)
+        r_m = next((c for c in ["agent_msisdn", "msisdn"] if c in ref_filtered.columns), None)
+        if r_sa and r_m and "msisdn" in oos_clean.columns:
+            m_map = ref_filtered.dropna(subset=[r_sa, r_m]).drop_duplicates(subset=[r_m]).set_index(r_m)[r_sa].to_dict()
+            oos_clean["zone_sa"] = oos_clean["msisdn"].astype(str).str.strip().map(m_map)
+            oos_col = "zone_sa"
 
-    return coverage.to_pandas()
+    if oos_col not in oos_clean.columns:
+        cov = ref_counts.copy()
+        cov["nb_oos"] = 0
+        cov["taux_oos_pct"] = 0.0
+        return cov.rename(columns={
+            ref_col: display_col,
+            "nb_oos": "POS en rupture",
+            "nb_total": "Total referentiel",
+            "taux_oos_pct": "Taux OOS (%)",
+        }).sort_values(display_col).reset_index(drop=True)
+
+    oos_clean[oos_col] = oos_clean[oos_col].astype(str).str.strip()
+    oos_clean["day_target"] = pd.to_numeric(oos_clean.get("day_target", 0), errors="coerce").fillna(0)
+    oos_clean["float_amount"] = pd.to_numeric(oos_clean.get("float_amount", 0), errors="coerce").fillna(0)
+
+    oos_grp = oos_clean.groupby(oos_col).agg(
+        nb_oos=("msisdn", "nunique"),
+        sum_float=("float_amount", "sum"),
+        sum_day_target=("day_target", "sum"),
+    ).reset_index()
+
+    merged = pd.merge(ref_counts, oos_grp, left_on=ref_col, right_on=oos_col, how="left")
+    merged["nb_oos"] = merged["nb_oos"].fillna(0).astype(int)
+    merged["sum_float"] = merged["sum_float"].fillna(0.0)
+    merged["sum_day_target"] = merged["sum_day_target"].fillna(0.0)
+
+    merged["taux_oos_pct"] = np.where(
+        merged["nb_total"] > 0,
+        (merged["nb_oos"] / merged["nb_total"] * 100.0).round(1),
+        0.0
+    )
+
+    res = merged[[ref_col, "nb_oos", "nb_total", "taux_oos_pct"]].rename(columns={
+        ref_col: display_col,
+        "nb_oos": "POS en rupture",
+        "nb_total": "Total referentiel",
+        "taux_oos_pct": "Taux OOS (%)",
+    }).sort_values("Taux OOS (%)", ascending=False).reset_index(drop=True)
+
+    return res
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _compute_cluster_coverage(
+    oos_df: pd.DataFrame,
+    ref_df: pd.DataFrame,
+    filters: OosHvcFilters,
+) -> pd.DataFrame:
+    return compute_coverage(oos_df, ref_df, filters, group_level="Cluster")
 
 
 # ---------------------------------------------------------------------------
@@ -993,15 +1064,23 @@ def extract_hvc_low_balance_from_tx(
     return_diagnostics: bool = False,
 ) -> pd.DataFrame | tuple[pd.DataFrame, dict]:
     """
-    1. Mappe From → référentiel POS (clean_phone)
-    2. Garde uniquement les HVC
-    3. Dernière balance + date dernière trx par POS (via From)
-    4. Filtre Balance < oos_target (ou Balance <= 0 pour rupture totale)
+    1. Détecte émetteur (From) et bénéficiaire (To) dans les transactions (clean_phone)
+    2. Garde uniquement les POS du segment HVC
+    3. Détermine l'état final de chaque POS HVC en lisant la Balance du dernier événement :
+       - Si la dernière transaction est un FROM (vente/émission) :
+         Balance = solde émetteur après opération (colonne Balance de la ligne).
+       - Si la dernière transaction est un TO (réception/rechargement float) :
+         Balance = colonne Balance de CETTE même ligne, qui reflète déjà le solde
+         actualisé du POS après réception. Pas de reconstruction via montants.
+    4. Règle de décision OOS :
+       Un POS est en rupture si son solde final <= 0 OU (oos_target > 0 et solde final < oos_target).
+       Si sa dernière apparition est un TO et que son solde reconstitué >= oos_target, il n'est PAS en OOS.
     5. Fournit un diagnostic détaillé si return_diagnostics=True
     """
     diag = {
         "total_tx": 0,
         "unique_from": 0,
+        "unique_to": 0,
         "hvc_tx": 0,
         "unique_hvc": 0,
         "hvc_with_target": 0,
@@ -1017,7 +1096,7 @@ def extract_hvc_low_balance_from_tx(
     df = tx_df.copy()
     df.columns = [str(c).strip() for c in df.columns]
 
-    # Colonnes transactions : 'From' (ou numéro émetteur)
+    # Colonnes transactions : 'From' (émetteur)
     from_col = next(
         (c for c in df.columns if str(c).lower() in ["from", "from_msisdn", "agent_msisdn", "num", "msisdn", "sender", "source"]),
         None,
@@ -1026,9 +1105,16 @@ def extract_hvc_low_balance_from_tx(
         raise ValueError("Colonne 'From' (ou numéro émetteur) absente des transactions")
 
     df["From_clean"] = df[from_col].apply(clean_phone)
-    df = df[df["From_clean"].notna() & (df["From_clean"] != "")].copy()
-    if df.empty:
-        return (pd.DataFrame(), diag) if return_diagnostics else pd.DataFrame()
+
+    # Colonne 'To' (bénéficiaire / réception de float)
+    to_col = next(
+        (c for c in df.columns if str(c).lower() in ["to", "to_msisdn", "receiver", "recipient", "beneficiary", "destinataire", "pos"]),
+        None,
+    )
+    if to_col:
+        df["To_clean"] = df[to_col].apply(clean_phone)
+    else:
+        df["To_clean"] = None
 
     # Colonne 'Date'
     date_col = next(
@@ -1040,7 +1126,7 @@ def extract_hvc_low_balance_from_tx(
     else:
         df["Date"] = pd.Timestamp.now()
 
-    # Colonne 'Balance'
+    # Colonne 'Balance' (solde émetteur)
     balance_col = next(
         (c for c in df.columns if str(c).lower() in ["balance", "solde", "float_amount", "reste", "balance_after"]),
         None,
@@ -1049,8 +1135,19 @@ def extract_hvc_low_balance_from_tx(
         raise ValueError("Colonne 'Balance' (ou Solde) absente des transactions")
     df["Balance"] = pd.to_numeric(df[balance_col], errors="coerce")
 
+    # Colonne 'Amount' (montant de la transaction)
+    amount_col = next(
+        (c for c in df.columns if str(c).lower() in ["amount", "montant", "value", "valeur"]),
+        None,
+    )
+    if amount_col:
+        df["Amount"] = pd.to_numeric(df[amount_col], errors="coerce").fillna(0.0).abs()
+    else:
+        df["Amount"] = 0.0
+
     diag["total_tx"] = len(df)
-    diag["unique_from"] = int(df["From_clean"].nunique())
+    diag["unique_from"] = int(df["From_clean"].dropna().nunique())
+    diag["unique_to"] = int(df["To_clean"].dropna().nunique()) if df["To_clean"].notna().any() else 0
 
     # Référentiel POS
     ref = ref_df.copy()
@@ -1080,8 +1177,15 @@ def extract_hvc_low_balance_from_tx(
     # Auto-fallback cibles si toutes les cibles sont nulles dans ref
     if ref["oos_target"].max() == 0:
         try:
-            from utils.turso_storage import load_setting
-            pt_df = load_setting("pos_targets")
+            from services.offline_data import get_offline_bundle
+
+            offline_bundle = get_offline_bundle()
+            if offline_bundle is not None:
+                pt_df = offline_bundle.tables.get("pos_targets", pd.DataFrame())
+            else:
+                from utils.turso_storage import load_setting
+
+                pt_df = load_setting("pos_targets")
             if pt_df is not None and not pt_df.empty:
                 pt_m = next((c for c in pt_df.columns if str(c).lower() in ["msisdn", "agent_msisdn", "num"]), None)
                 pt_o = next((c for c in pt_df.columns if "oos" in str(c).lower()), None)
@@ -1102,6 +1206,11 @@ def extract_hvc_low_balance_from_tx(
         except Exception:
             pass
 
+    # Dédoublonnage strict par MSISDN AVANT le filtre HVC :
+    # si un POS figure dans plusieurs fichiers maîtres (ex: migré en LVC dans Centre III),
+    # sa dernière fiche écrase l'ancienne afin qu'un LVC ne soit jamais retenu comme HVC.
+    ref = ref[ref["msisdn_clean"].notna()].drop_duplicates(subset=["msisdn_clean"], keep="last").copy()
+
     # Segment HVC
     seg_col = next((c for c in ref.columns if str(c).lower() in ["segment_group", "segment group", "segment"]), None)
     if seg_col:
@@ -1119,52 +1228,95 @@ def extract_hvc_low_balance_from_tx(
             keep_ref.append(c)
     ref_hvc = ref_hvc[keep_ref].drop_duplicates("msisdn_clean")
 
-    # Join transactions → HVC
-    joined = df.merge(
-        ref_hvc,
-        left_on="From_clean",
-        right_on="msisdn_clean",
-        how="inner",
-    )
-    if joined.empty:
+    hvc_msisdns = set(ref_hvc["msisdn_clean"].dropna().unique())
+    if not hvc_msisdns:
         return (pd.DataFrame(), diag) if return_diagnostics else pd.DataFrame()
 
-    diag["hvc_tx"] = len(joined)
-    diag["unique_hvc"] = int(joined["From_clean"].nunique())
+    # Construction des événements chronologiques pour chaque POS HVC (From et To)
+    events_list = []
 
-    # Dernière transaction par POS (From)
-    joined = joined.sort_values("Date")
-    last = joined.groupby("From_clean", as_index=False).last()
+    # Événements FROM (émission/vente : solde exact)
+    mask_from = df["From_clean"].isin(hvc_msisdns) & df["Date"].notna()
+    if mask_from.any():
+        df_from = df.loc[mask_from, ["From_clean", "Date", "Balance", "Amount"]].copy()
+        df_from = df_from.rename(columns={"From_clean": "msisdn"})
+        df_from["role"] = "FROM"
+        events_list.append(df_from)
 
-    diag["hvc_with_target"] = int((last["oos_target"] > 0).sum())
-    diag["min_balance"] = float(last["Balance"].min()) if not last["Balance"].dropna().empty else None
-    diag["max_balance"] = float(last["Balance"].max()) if not last["Balance"].dropna().empty else None
+    # Événements TO (réception/rechargement : float entrant)
+    if df["To_clean"].notna().any():
+        mask_to = df["To_clean"].isin(hvc_msisdns) & df["Date"].notna()
+        if mask_to.any():
+            df_to = df.loc[mask_to, ["To_clean", "Date", "Balance", "Amount"]].copy()
+            df_to = df_to.rename(columns={"To_clean": "msisdn"})
+            df_to["role"] = "TO"
+            events_list.append(df_to)
 
-    # Garder un échantillon des POS HVC analysés pour le diagnostic utilisateur
-    sample_cols = [c for c in ["From_clean", "full_name", "Balance", "oos_target", "day_target", "Date"] if c in last.columns]
-    diag["sample_matched"] = last[sample_cols].head(8).to_dict(orient="records")
+    if not events_list:
+        return (pd.DataFrame(), diag) if return_diagnostics else pd.DataFrame()
 
-    # Détection de rupture (OOS) :
-    # 1. Soit solde <= 0 (rupture totale)
-    # 2. Soit oos_target > 0 et Balance < oos_target (sous seuil)
-    is_oos_mask = (last["Balance"].fillna(0) <= 0) | (
-        (last["oos_target"] > 0) & (last["Balance"] < last["oos_target"])
+    all_events = pd.concat(events_list, ignore_index=True)
+    all_events = all_events.sort_values(["msisdn", "Date"])
+
+    diag["hvc_tx"] = len(all_events)
+
+    # Détermination de l'état final de chaque POS HVC
+    pos_states = []
+    for msisdn, group in all_events.groupby("msisdn", sort=False):
+        last_row = group.iloc[-1]
+        last_time = last_row["Date"]
+        last_role = last_row["role"]
+
+        if last_role == "FROM":
+            # Le POS a terminé par une émission : sa balance exacte est enregistrée
+            final_balance = last_row["Balance"] if pd.notna(last_row["Balance"]) else 0.0
+        else:
+            # Le POS a terminé par une réception (TO) :
+            # La colonne Balance de cette même ligne contient déjà le solde
+            # actualisé du POS après réception — on la lit directement.
+            final_balance = last_row["Balance"] if pd.notna(last_row["Balance"]) else 0.0
+
+        pos_states.append({
+            "msisdn": msisdn,
+            "last_trx_time": last_time,
+            "last_role": last_role,
+            "final_balance": final_balance,
+        })
+
+    df_states = pd.DataFrame(pos_states)
+    diag["unique_hvc"] = len(df_states)
+
+    # Jointure avec le référentiel HVC
+    merged = df_states.merge(ref_hvc, left_on="msisdn", right_on="msisdn_clean", how="inner")
+    diag["hvc_with_target"] = int((merged["oos_target"] > 0).sum())
+    diag["min_balance"] = float(merged["final_balance"].min()) if not merged["final_balance"].dropna().empty else None
+    diag["max_balance"] = float(merged["final_balance"].max()) if not merged["final_balance"].dropna().empty else None
+
+    # Échantillon pour diagnostic
+    sample_cols = [c for c in ["msisdn", "full_name", "final_balance", "oos_target", "day_target", "last_trx_time", "last_role"] if c in merged.columns]
+    diag["sample_matched"] = merged[sample_cols].head(8).to_dict(orient="records")
+
+    # Règle de décision OOS :
+    # 1. Soit solde final <= 0 (rupture totale)
+    # 2. Soit oos_target > 0 et solde final < oos_target (sous seuil)
+    is_oos_mask = (merged["final_balance"].fillna(0) <= 0) | (
+        (merged["oos_target"] > 0) & (merged["final_balance"] < merged["oos_target"])
     )
-    oos_pos = last[is_oos_mask].copy()
+    oos_pos = merged[is_oos_mask].copy()
 
     diag["oos_count"] = len(oos_pos)
 
     if oos_pos.empty:
         return (pd.DataFrame(), diag) if return_diagnostics else pd.DataFrame()
 
-    # Format type listing_oos
+    # Format de sortie type listing_oos
     result = pd.DataFrame({
-        "msisdn": oos_pos["From_clean"],
+        "msisdn": oos_pos["msisdn"],
         "full_name": oos_pos.get("full_name", oos_pos.get("profile", "N/A")),
-        "float_amount": oos_pos["Balance"].fillna(0).round(0).astype(int),
+        "float_amount": oos_pos["final_balance"].fillna(0).round(0).astype(int),
         "day_target": oos_pos["day_target"].fillna(0).round(0).astype(int),
         "oos_pct": oos_pos["oos_target"].fillna(0).round(0).astype(int),
-        "last_trx_time": oos_pos["Date"],
+        "last_trx_time": oos_pos["last_trx_time"],
         "zone": oos_pos.get("zone", oos_pos.get("Zone", "N/A")),
         "territory": oos_pos.get("territory", oos_pos.get("Territory", "N/A")),
         "cluster": oos_pos.get("cluster", oos_pos.get("Cluster", oos_pos.get("quartier", "N/A"))),
@@ -1311,63 +1463,439 @@ def _format_hours_to_time_str(hours_float: float) -> str:
     return f"{h:02d}h {m:02d}m"
 
 
-@st.cache_data(ttl=120, show_spinner=False)  # 2 minutes — calcul Polars intensif
+def normalize_territory_name(terr: Any) -> str:
+    """Harmonise les libellés de territoires (ex: BASTOS / Yaoundé Bastos -> YAOUNDE BASTOS)."""
+    if terr is None or pd.isna(terr):
+        return "N/A"
+    s = str(terr).strip().upper()
+    s = re.sub(r"\s+", " ", s)
+    if s in ("NONE", "NAN", "N/A", "INCONNU", ""):
+        return "N/A"
+
+    for c_from, c_to in [("É", "E"), ("È", "E"), ("Ê", "E"), ("Ë", "E")]:
+        s = s.replace(c_from, c_to)
+
+    aliases = {
+        "BASTOS": "YAOUNDE BASTOS",
+        "YAOUNDE BASTOS": "YAOUNDE BASTOS",
+        "ETOUDI": "YAOUNDE ETOUDI",
+        "YAOUNDE ETOUDI": "YAOUNDE ETOUDI",
+        "NGOUSSO": "YAOUNDE NGOUSSO",
+        "YAOUNDE NGOUSSO": "YAOUNDE NGOUSSO",
+        "MIMBOMAN": "YAOUNDE MIMBOMAN",
+        "YAOUNDE MIMBOMAN": "YAOUNDE MIMBOMAN",
+        "NKOABANG": "YAOUNDE NKOABANG",
+        "YAOUNDE NKOABANG": "YAOUNDE NKOABANG",
+    }
+    if s in aliases:
+        return aliases[s]
+
+    for short_t, full_t in [
+        ("BASTOS", "YAOUNDE BASTOS"),
+        ("ETOUDI", "YAOUNDE ETOUDI"),
+        ("NGOUSSO", "YAOUNDE NGOUSSO"),
+        ("MIMBOMAN", "YAOUNDE MIMBOMAN"),
+        ("NKOABANG", "YAOUNDE NKOABANG"),
+    ]:
+        if short_t in s and "YAOUNDE" not in s:
+            return full_t
+
+    return s
+
+
+def normalize_sa_name(sa: Any) -> str:
+    """Harmonise les libellés de Zone SA (espaces multiples, trim)."""
+    if sa is None or pd.isna(sa):
+        return "N/A"
+    s = str(sa).strip().upper()
+    s = re.sub(r"\s+", " ", s)
+    if s in ("NONE", "NAN", "N/A", "INCONNU", ""):
+        return "N/A"
+    return s
+
+
+def get_commercial_zone_mapping() -> dict[str, tuple[str, str]]:
+    """Retourne un mapping normalisé nom_commercial -> (zone_territoire, zone_sa)."""
+    mapping: dict[str, tuple[str, str]] = {}
+    try:
+        from models.db import get_connection
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT nom_ccial, zone_territoire, zone_sa FROM referentiel_commerciaux WHERE nom_ccial IS NOT NULL")
+            for nom, terr, sa in cur.fetchall():
+                key = re.sub(r"[^A-Z0-9]", "", str(nom).upper())
+                if key:
+                    mapping[key] = (normalize_territory_name(terr), normalize_sa_name(sa))
+    except Exception:
+        pass
+
+    if not mapping:
+        try:
+            from utils.turso_storage import load_setting
+            df_comm = load_setting("commerciaux")
+            if df_comm is not None and not df_comm.empty:
+                for _, r in df_comm.iterrows():
+                    nom = r.get("Nom_Ccial")
+                    if pd.notna(nom):
+                        key = re.sub(r"[^A-Z0-9]", "", str(nom).upper())
+                        terr = normalize_territory_name(r.get("Zone_Territoire", "N/A"))
+                        sa = normalize_sa_name(r.get("Zone_SA", "N/A"))
+                        if key:
+                            mapping[key] = (terr, sa)
+        except Exception:
+            pass
+    return mapping
+
+
+def export_ranking_to_excel_by_zone(df_ranking: pd.DataFrame) -> bytes:
+    """Génère un classeur Excel richement stylé pour le classement des commerciaux :
+    - Onglet 1 : Classement Global (avec indicateurs de performance)
+    - Onglets Territoires : Classement spécifique par Territoire (Rang propre 🥇 1, 🥈 2...)
+    - Onglets Zone SA : Classement spécifique par Zone SA (Rang propre 🥇 1, 🥈 2...)
+    - Indicateurs visuels, couleurs conditionnelles et bordures professionnelles (OpenPyXL).
+    """
+    import openpyxl
+    from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    buf = io.BytesIO()
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)  # Retirer la feuille vide par défaut
+
+    # Styles réutilisables
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+
+    score_green_fill = PatternFill(start_color="D4EDDA", end_color="D4EDDA", fill_type="solid")
+    score_green_font = Font(name="Calibri", size=10, bold=True, color="155724")
+
+    score_yellow_fill = PatternFill(start_color="FFF3CD", end_color="FFF3CD", fill_type="solid")
+    score_yellow_font = Font(name="Calibri", size=10, bold=True, color="856404")
+
+    score_red_fill = PatternFill(start_color="F8D7DA", end_color="F8D7DA", fill_type="solid")
+    score_red_font = Font(name="Calibri", size=10, bold=True, color="721C24")
+
+    rupture_fill = PatternFill(start_color="F8D7DA", end_color="F8D7DA", fill_type="solid")
+    rupture_font = Font(name="Calibri", size=10, bold=True, color="721C24")
+
+    sains_fill = PatternFill(start_color="D4EDDA", end_color="D4EDDA", fill_type="solid")
+    sains_font = Font(name="Calibri", size=10, bold=True, color="155724")
+
+    border_thin = Border(
+        left=Side(style="thin", color="CBD5E1"),
+        right=Side(style="thin", color="CBD5E1"),
+        top=Side(style="thin", color="CBD5E1"),
+        bottom=Side(style="thin", color="CBD5E1"),
+    )
+
+    def _style_sheet(ws):
+        ws.row_dimensions[1].height = 26
+        for col_num in range(1, ws.max_column + 1):
+            cell = ws.cell(row=1, column=col_num)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+        score_col = None
+        rupture_col = None
+        sains_col = None
+        res_col = None
+        redondants_col = None
+        rank_cols = set()
+
+        headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
+        for idx, h in enumerate(headers, start=1):
+            if h == "Score Final (/100)": score_col = idx
+            elif h == "POS Rupture Actuelle": rupture_col = idx
+            elif h == "POS Sains (Période)": sains_col = idx
+            elif h == "Taux Résolution (%)": res_col = idx
+            elif h == "POS Redondants": redondants_col = idx
+            elif h in ("Rang Territoire", "Rang Zone SA"): rank_cols.add(idx)
+
+        for r in range(2, ws.max_row + 1):
+            ws.row_dimensions[r].height = 20
+            for c in range(1, ws.max_column + 1):
+                cell = ws.cell(row=r, column=c)
+                cell.border = border_thin
+                cell.font = Font(name="Calibri", size=10)
+                cell.alignment = Alignment(vertical="center", horizontal="left" if c in (2, 11) else "center")
+
+                if c in rank_cols and cell.value:
+                    rank_text = str(cell.value)
+                    if "🥇" in rank_text:
+                        cell.fill = PatternFill(start_color="FFF3CD", end_color="FFF3CD", fill_type="solid")
+                        cell.font = Font(name="Calibri", size=10, bold=True, color="856404")
+                    elif "🥈" in rank_text:
+                        cell.fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+                        cell.font = Font(name="Calibri", size=10, bold=True, color="334155")
+                    elif "🥉" in rank_text:
+                        cell.fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+                        cell.font = Font(name="Calibri", size=10, bold=True, color="9A3412")
+
+                # Indicateur Score Final (/100)
+                if c == score_col and cell.value is not None:
+                    try:
+                        val = float(cell.value)
+                        if val >= 80:
+                            cell.fill = score_green_fill
+                            cell.font = score_green_font
+                        elif val >= 50:
+                            cell.fill = score_yellow_fill
+                            cell.font = score_yellow_font
+                        else:
+                            cell.fill = score_red_fill
+                            cell.font = score_red_font
+                    except Exception:
+                        pass
+
+                # Indicateur POS Rupture Actuelle
+                if c == rupture_col and cell.value is not None:
+                    try:
+                        val = int(cell.value)
+                        if val > 0:
+                            cell.fill = rupture_fill
+                            cell.font = rupture_font
+                        else:
+                            cell.fill = sains_fill
+                            cell.font = sains_font
+                    except Exception:
+                        pass
+
+                # Indicateur POS Sains (Période)
+                if c == sains_col and cell.value is not None:
+                    try:
+                        val = int(cell.value)
+                        if val > 0:
+                            cell.fill = sains_fill
+                            cell.font = sains_font
+                    except Exception:
+                        pass
+
+                # Indicateur Taux Résolution (%)
+                if c == res_col and cell.value is not None:
+                    try:
+                        val = float(cell.value)
+                        if val >= 70:
+                            cell.fill = score_green_fill
+                            cell.font = score_green_font
+                        elif val < 40:
+                            cell.fill = score_red_fill
+                            cell.font = score_red_font
+                    except Exception:
+                        pass
+
+                if c == redondants_col and cell.value is not None:
+                    try:
+                        val = int(cell.value)
+                        if val >= 2:
+                            cell.fill = score_red_fill
+                            cell.font = score_red_font
+                        elif val == 1:
+                            cell.fill = score_yellow_fill
+                            cell.font = score_yellow_font
+                    except Exception:
+                        pass
+
+        for col_num in range(1, ws.max_column + 1):
+            col_letter = get_column_letter(col_num)
+            max_len = max(len(str(ws.cell(row=r, column=col_num).value or "")) for r in range(1, ws.max_row + 1))
+            ws.column_dimensions[col_letter].width = min(max(max_len + 3, 11), 45)
+
+    # 1. Vue complète avec rangs indépendants par territoire et par SA
+    global_ranking = df_ranking.drop(columns=["Rang"], errors="ignore").sort_values(
+        ["Territoire Commercial", "Score Final (/100)", "Total POS Accumulés"],
+        ascending=[True, False, False],
+        kind="stable",
+    )
+    ws_global = wb.create_sheet(title="Tous - rangs locaux")
+    ws_global.append(list(global_ranking.columns))
+    for r in global_ranking.itertuples(index=False):
+        ws_global.append(list(r))
+    _style_sheet(ws_global)
+
+    # 2. Onglets par Territoire Commercial (Rang propre recalculé)
+    if "Territoire Commercial" in df_ranking.columns:
+        for terr, sub in df_ranking.groupby("Territoire Commercial"):
+            norm_terr = normalize_territory_name(terr)
+            if norm_terr in ("N/A", "INCONNU", ""):
+                continue
+            sub_sorted = sub.sort_values(["Score Final (/100)", "Total POS Accumulés"], ascending=[False, False]).reset_index(drop=True)
+            sub_copy = sub_sorted.drop(columns=["Rang"], errors="ignore")
+
+            clean_name = re.sub(r'[\/\\?*:[\]]', '_', f"T - {norm_terr}").strip()[:30]
+            ws_t = wb.create_sheet(title=clean_name)
+            ws_t.append(list(sub_copy.columns))
+            for r in sub_copy.itertuples(index=False):
+                ws_t.append(list(r))
+            _style_sheet(ws_t)
+
+    # 3. Onglets par Zone SA Commercial (Rang propre recalculé)
+    if "Zone SA Commercial" in df_ranking.columns:
+        for sa, sub in df_ranking.groupby("Zone SA Commercial"):
+            norm_sa = normalize_sa_name(sa)
+            if norm_sa in ("N/A", "INCONNU", ""):
+                continue
+            sub_sorted = sub.sort_values(["Score Final (/100)", "Total POS Accumulés"], ascending=[False, False]).reset_index(drop=True)
+            sub_copy = sub_sorted.drop(columns=["Rang"], errors="ignore")
+
+            clean_name = re.sub(r'[\/\\?*:[\]]', '_', f"SA - {norm_sa}").strip()[:30]
+            if clean_name in wb.sheetnames:
+                clean_name = f"{clean_name[:26]}_{len(wb.sheetnames)}"
+            ws_sa = wb.create_sheet(title=clean_name)
+            ws_sa.append(list(sub_copy.columns))
+            for r in sub_copy.itertuples(index=False):
+                ws_sa.append(list(r))
+            _style_sheet(ws_sa)
+
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@st.cache_data(ttl=120, show_spinner=False)
 def compute_commercial_ranking(df_full: pd.DataFrame) -> pd.DataFrame:
-    """Calcul du classement des commerciaux avec Polars (optimisé en mémoire)."""
-    if df_full.empty or "msisdn" not in df_full.columns or "snapshot_date" not in df_full.columns:
+    """Calcul du classement des commerciaux avec vision portefeuille, récurrence et pires POS."""
+    if df_full.empty or "msisdn" not in df_full.columns:
         return pd.DataFrame(columns=[
-            "Rang", "Commercial", "POS Uniques OOS", "Cumul Apparitions OOS",
+            "Rang", "Commercial", "Territoire Commercial", "Zone SA Commercial",
+            "Rang Territoire", "Rang Zone SA",
+            "Portefeuille Total", "POS Sains (Période)", "POS Rupture Actuelle",
+            "Total POS Accumulés", "Nouveaux POS", "POS Redondants", "3 Pires POS", "Cumul Apparitions OOS",
             "Fréquence Moy.", "POS Corrigés", "Taux Résolution (%)", "Score Final (/100)"
         ])
 
     unassigned = {"NON ATTRIBUÉ", "NON ATTRIBUE", "UNASSIGNED", "N/A", "NONE", "NAN", ""}
-    needed_cols = ["msisdn", "snapshot_date"]
-    if "commercial" in df_full.columns:
-        needed_cols.append("commercial")
 
-    sub_df = df_full[needed_cols]
-    lf = pl.from_pandas(sub_df).lazy()
+    # 1. Portefeuille mapping
+    portfolio_map = {}
+    try:
+        mapping = get_hvc_commercial_mapping()
+        if not mapping.empty and "hvc_msisdn" in mapping.columns and "commercial" in mapping.columns:
+            m_clean = mapping.dropna(subset=["commercial"]).copy()
+            m_clean["commercial"] = m_clean["commercial"].astype(str).str.strip()
+            m_clean = m_clean[~m_clean["commercial"].str.upper().isin(unassigned)]
+            portfolio_map = m_clean.groupby("commercial")["hvc_msisdn"].nunique().to_dict()
+    except Exception:
+        portfolio_map = {}
 
-    if "commercial" in df_full.columns:
-        lf = lf.filter(
-            pl.col("commercial").is_not_null() &
-            ~pl.col("commercial").cast(pl.Utf8).str.strip_chars().str.to_uppercase().is_in(unassigned)
-        )
+    df = df_full.copy()
+    df["msisdn"] = df["msisdn"].astype(str).str.strip()
+    if "commercial" not in df.columns:
+        df["commercial"] = "Non attribué"
+    else:
+        df["commercial"] = df["commercial"].astype(str).str.strip()
 
-    lf = lf.with_columns([
-        pl.col("msisdn").cast(pl.Utf8).str.strip_chars(),
-        pl.col("snapshot_date").str.slice(0, 10).alias("_day")
-    ])
+    df = df[~df["commercial"].str.upper().isin(unassigned)]
+    if df.empty:
+        return pd.DataFrame()
 
-    # Évite le partitionnement coûteux over("_day") : join avec le max de snapshot_date par jour
-    max_day_snap = lf.group_by("_day").agg(pl.col("snapshot_date").max().alias("_max_snap"))
-    lf = lf.join(max_day_snap, on="_day", how="left").with_columns(
-        (pl.col("snapshot_date") == pl.col("_max_snap")).alias("is_last_snap")
-    )
+    has_snap = "snapshot_date" in df.columns and df["snapshot_date"].notna().any()
+    latest_snap = df["snapshot_date"].max() if has_snap else None
 
-    pos_day = lf.group_by(["msisdn", "_day", "commercial"]).agg(
-        pl.col("is_last_snap").any().alias("in_last_snap")
-    )
+    # Calcul des résolutions (POS corrigés) par jour via Polars
+    pos_corrected_df = {}
+    if has_snap:
+        try:
+            lf = pl.from_pandas(df[["msisdn", "commercial", "snapshot_date"]]).lazy()
+            lf = lf.with_columns(pl.col("snapshot_date").str.slice(0, 10).alias("_day"))
+            max_day_snap = lf.group_by("_day").agg(pl.col("snapshot_date").max().alias("_max_snap"))
+            lf = lf.join(max_day_snap, on="_day", how="left").with_columns(
+                (pl.col("snapshot_date") == pl.col("_max_snap")).alias("is_last_snap")
+            )
+            pos_day = lf.group_by(["msisdn", "_day", "commercial"]).agg(
+                pl.col("is_last_snap").any().alias("in_last_snap")
+            )
+            pos_corrected_df = pos_day.filter(~pl.col("in_last_snap")).group_by("commercial").agg(
+                pl.col("msisdn").n_unique().alias("pos_corriges")
+            ).collect().to_pandas().set_index("commercial")["pos_corriges"].to_dict()
+        except Exception:
+            pos_corrected_df = {}
 
-    pos_corrected = pos_day.filter(~pl.col("in_last_snap")).group_by("commercial").agg(
-        pl.col("msisdn").n_unique().alias("pos_corriges")
-    )
+    comm_zone_map = get_commercial_zone_mapping()
 
-    comm_stats = lf.group_by("commercial").agg([
-        pl.col("msisdn").n_unique().alias("pos_uniques"),
-        pl.len().alias("cumul_apparitions")
-    ]).join(pos_corrected, on="commercial", how="left").with_columns(
-        pl.col("pos_corriges").fill_null(0)
-    )
+    rows = []
+    for ccial, df_c in df.groupby("commercial"):
+        total_accumule = df_c["msisdn"].nunique()
+        cumul_apparitions = len(df_c)
+        pos_counts = df_c["msisdn"].value_counts()
 
-    comm_stats = comm_stats.with_columns([
-        (pl.col("cumul_apparitions") / pl.col("pos_uniques")).round(2).alias("frequence_moy"),
-        (pl.col("pos_corriges") / pl.col("pos_uniques") * 100.0).round(0).cast(pl.Int64).alias("taux_resolution"),
-        (
-            (pl.col("pos_corriges") / pl.col("pos_uniques") * 70.0) +
-            pl.max_horizontal(0.0, 30.0 - (pl.col("cumul_apparitions") / pl.col("pos_uniques") * 10.0))
-        ).round(2).alias("score_final")
-    ]).sort(["score_final", "pos_uniques"], descending=[True, True]).collect()
+        # Résolution du Territoire et de la Zone SA du commercial
+        comm_norm = re.sub(r"[^A-Z0-9]", "", str(ccial).upper())
+        terr_comm, sa_comm = comm_zone_map.get(comm_norm, ("N/A", "N/A"))
+        if (terr_comm == "N/A" or not terr_comm) and "territory" in df_c.columns:
+            m_t = df_c["territory"].dropna()
+            m_t = m_t[~m_t.astype(str).str.upper().isin(["NONE", "NAN", "INCONNU", "N/A", ""])]
+            if not m_t.empty:
+                terr_comm = str(m_t.mode().iloc[0]).strip()
+        if (sa_comm == "N/A" or not sa_comm) and "zone_sa" in df_c.columns:
+            m_sa = df_c["zone_sa"].dropna()
+            m_sa = m_sa[~m_sa.astype(str).str.upper().isin(["NONE", "NAN", "INCONNU", "N/A", ""])]
+            if not m_sa.empty:
+                sa_comm = str(m_sa.mode().iloc[0]).strip()
+
+        terr_comm = normalize_territory_name(terr_comm)
+        sa_comm = normalize_sa_name(sa_comm)
+
+        # POS Redondants (>= 2 apparitions)
+        pos_redondants = int((pos_counts >= 2).sum())
+
+        # Dernier snapshot et Nouveaux POS
+        if latest_snap:
+            df_latest = df_c[df_c["snapshot_date"] == latest_snap]
+            pos_latest = set(df_latest["msisdn"])
+            nouveaux_pos = sum(1 for m in pos_latest if pos_counts.get(m, 0) == 1)
+            pos_actifs = len(pos_latest)
+        else:
+            nouveaux_pos = int((pos_counts == 1).sum())
+            pos_actifs = total_accumule
+
+        # Portefeuille et Double Vision POS Sains / En Rupture (Option 2)
+        portefeuille = portfolio_map.get(ccial, 0)
+        if portefeuille < total_accumule:
+            portefeuille = total_accumule
+
+        pos_sains_periode = max(0, portefeuille - total_accumule)
+        pos_rupture_actuelle = pos_actifs
+
+        # 3 Pires POS
+        worst_pos_list = []
+        top3_msisdns = pos_counts.head(3).index.tolist()
+        for m in top3_msisdns:
+            cnt = pos_counts[m]
+            sub_m = df_c[df_c["msisdn"] == m]
+            name = sub_m["full_name"].iloc[0] if "full_name" in sub_m.columns and pd.notna(sub_m["full_name"].iloc[0]) else f"POS_{m}"
+            if name.startswith("POS_") and len(name) > 15:
+                name = m
+            worst_pos_list.append(f"{name} ({m}: {cnt}x)")
+        trois_pires_pos = " | ".join(worst_pos_list) if worst_pos_list else "-"
+
+        # Performance & Score
+        pos_corriges = pos_corrected_df.get(ccial, 0)
+        freq_moy = round(cumul_apparitions / total_accumule, 2) if total_accumule > 0 else 1.0
+        taux_res = round(pos_corriges / total_accumule * 100.0, 1) if total_accumule > 0 else 0.0
+        score_final = round((taux_res * 0.70) + max(0.0, 30.0 - (freq_moy * 10.0)), 2)
+
+        rows.append({
+            "Commercial": ccial,
+            "Territoire Commercial": terr_comm,
+            "Zone SA Commercial": sa_comm,
+            "Portefeuille Total": portefeuille,
+            "POS Sains (Période)": pos_sains_periode,
+            "POS Rupture Actuelle": pos_rupture_actuelle,
+            "Total POS Accumulés": total_accumule,
+            "POS Redondants": pos_redondants,
+            "3 Pires POS": trois_pires_pos,
+            "Cumul Apparitions OOS": cumul_apparitions,
+            "Fréquence Moy.": freq_moy,
+            "POS Corrigés": pos_corriges,
+            "Taux Résolution (%)": taux_res,
+            "Score Final (/100)": score_final,
+        })
+
+    res = pd.DataFrame(rows)
+    if res.empty:
+        return res
+
+    res = res.sort_values(["Score Final (/100)", "Total POS Accumulés"], ascending=[False, False]).reset_index(drop=True)
 
     def _format_rank(idx: int) -> str:
         if idx == 0: return "🥇 1"
@@ -1375,18 +1903,131 @@ def compute_commercial_ranking(df_full: pd.DataFrame) -> pd.DataFrame:
         if idx == 2: return "🥉 3"
         return str(idx + 1)
 
-    ranks = [_format_rank(i) for i in range(len(comm_stats))]
-    res = comm_stats.to_pandas()
-    res["Rang"] = ranks
-    return res.rename(columns={
-        "commercial": "Commercial",
-        "pos_uniques": "POS Uniques OOS",
-        "cumul_apparitions": "Cumul Apparitions OOS",
-        "frequence_moy": "Fréquence Moy.",
-        "pos_corriges": "POS Corrigés",
-        "taux_resolution": "Taux Résolution (%)",
-        "score_final": "Score Final (/100)",
-    })[["Rang", "Commercial", "POS Uniques OOS", "Cumul Apparitions OOS", "Fréquence Moy.", "POS Corrigés", "Taux Résolution (%)", "Score Final (/100)"]]
+    res.insert(0, "Rang", [_format_rank(i) for i in range(len(res))])
+
+    for group_column, rank_column in (
+        ("Territoire Commercial", "Rang Territoire"),
+        ("Zone SA Commercial", "Rang Zone SA"),
+    ):
+        ordered = res.sort_values(
+            [group_column, "Score Final (/100)", "Total POS Accumulés", "Commercial"],
+            ascending=[True, False, False, True],
+            kind="stable",
+        )
+        local_ranks = ordered.groupby(group_column, dropna=False, sort=False).cumcount()
+        res[rank_column] = local_ranks.map(_format_rank).reindex(res.index)
+
+    return res
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def compute_worst_sites_ranking(
+    df_full: pd.DataFrame,
+    ref_df: pd.DataFrame,
+    filters: OosHvcFilters
+) -> pd.DataFrame:
+    """Analyse des pires sites en rupture avec classement intra-cluster et taux OOS."""
+    if df_full.empty:
+        return pd.DataFrame()
+
+    df = df_full.copy()
+    site_col = "sitename" if "sitename" in df.columns and df["sitename"].notna().any() else "site_key"
+    if site_col not in df.columns:
+        return pd.DataFrame()
+
+    df[site_col] = df[site_col].fillna("Inconnu").astype(str).str.strip()
+    df = df[~df[site_col].str.upper().isin(["INCONNU", "NONE", "NAN", "", "N/A"])]
+    if df.empty:
+        return pd.DataFrame()
+
+    ref_filtered = _filter_ref(ref_df, filters) if ref_df is not None and not ref_df.empty else pd.DataFrame()
+    site_pos_ref_map = {}
+    site_sa_map = {}
+    if not ref_filtered.empty:
+        r_site_col = next((c for c in ["sitename", "site_key"] if c in ref_filtered.columns), None)
+        r_msisdn = next((c for c in ["agent_msisdn", "msisdn"] if c in ref_filtered.columns), None)
+        r_sa = next((c for c in ["zone_sa", "sa_incharge", "Zone_SA_Normalisee"] if c in ref_filtered.columns), None)
+        if r_site_col and r_msisdn:
+            ref_clean = ref_filtered.dropna(subset=[r_site_col, r_msisdn]).copy()
+            ref_clean[r_site_col] = ref_clean[r_site_col].astype(str).str.strip()
+            site_pos_ref_map = ref_clean.groupby(r_site_col)[r_msisdn].nunique().to_dict()
+        if r_site_col and r_sa:
+            ref_clean_sa = ref_filtered.dropna(subset=[r_site_col, r_sa]).copy()
+            ref_clean_sa[r_site_col] = ref_clean_sa[r_site_col].astype(str).str.strip()
+            site_sa_map = ref_clean_sa.groupby(r_site_col)[r_sa].first().to_dict()
+
+    df["day_target"] = pd.to_numeric(df["day_target"], errors="coerce").fillna(0) if "day_target" in df.columns else 0.0
+    df["float_amount"] = pd.to_numeric(df["float_amount"], errors="coerce").fillna(0) if "float_amount" in df.columns else 0.0
+    df["deficit"] = np.maximum(0, df["day_target"] - df["float_amount"]) if "deficit" not in df.columns else pd.to_numeric(df["deficit"], errors="coerce").fillna(0)
+
+    rows = []
+    for site, df_s in df.groupby(site_col):
+        pos_rupture = df_s["msisdn"].nunique()
+        cumul_ruptures = len(df_s)
+        total_site = site_pos_ref_map.get(site, pos_rupture)
+        if total_site < pos_rupture:
+            total_site = pos_rupture
+
+        taux_oos = round(pos_rupture / total_site * 100.0, 1) if total_site > 0 else 0.0
+
+        deficit_total = int(round(df_s["deficit"].sum()))
+
+        cluster = df_s["cluster"].iloc[0] if "cluster" in df_s.columns and pd.notna(df_s["cluster"].iloc[0]) else "N/A"
+        territory = df_s["territory"].iloc[0] if "territory" in df_s.columns and pd.notna(df_s["territory"].iloc[0]) else "N/A"
+        zone_sa = df_s["zone_sa"].iloc[0] if "zone_sa" in df_s.columns and pd.notna(df_s["zone_sa"].iloc[0]) and str(df_s["zone_sa"].iloc[0]).strip() not in ("None", "nan", "N/A", "") else site_sa_map.get(site, "N/A")
+
+        # Pire POS du Site
+        pos_counts = df_s["msisdn"].value_counts()
+        if not pos_counts.empty:
+            worst_m = pos_counts.index[0]
+            worst_cnt = pos_counts.iloc[0]
+            sub_w = df_s[df_s["msisdn"] == worst_m]
+            name = sub_w["full_name"].iloc[0] if "full_name" in sub_w.columns and pd.notna(sub_w["full_name"].iloc[0]) else f"POS_{worst_m}"
+            if name.startswith("POS_") and len(name) > 15:
+                name = worst_m
+            pire_pos = f"{name} ({worst_m}: {worst_cnt}x)"
+        else:
+            pire_pos = "-"
+
+        rows.append({
+            "Site": site,
+            "Cluster": cluster,
+            "Territoire": territory,
+            "Zone SA": zone_sa,
+            "POS en Rupture": pos_rupture,
+            "Total POS Site": total_site,
+            "Taux OOS Site (%)": taux_oos,
+            "Cumul Ruptures": cumul_ruptures,
+            "Déficit Float Estimé": deficit_total,
+            "Pire POS du Site": pire_pos,
+        })
+
+    res = pd.DataFrame(rows)
+    if res.empty:
+        return res
+
+    # Classement intra-cluster
+    res["_cluster_total_sites"] = res.groupby("Cluster")["Site"].transform("count")
+    res["_cluster_rank_num"] = res.groupby("Cluster")["Taux OOS Site (%)"].rank(ascending=False, method="min").astype(int)
+    res["Rang dans le Cluster"] = "#" + res["_cluster_rank_num"].astype(str) + " / " + res["_cluster_total_sites"].astype(str)
+
+    # Tri global par sévérité
+    res = res.sort_values(["Taux OOS Site (%)", "Cumul Ruptures", "POS en Rupture"], ascending=[False, False, False]).reset_index(drop=True)
+
+    def _format_rank(idx: int) -> str:
+        if idx == 0: return "🥇 1"
+        if idx == 1: return "🥈 2"
+        if idx == 2: return "🥉 3"
+        return str(idx + 1)
+
+    res.insert(0, "Rang Global", [_format_rank(i) for i in range(len(res))])
+
+    cols_order = [
+        "Rang Global", "Rang dans le Cluster", "Site", "Cluster", "Territoire", "Zone SA",
+        "POS en Rupture", "Total POS Site", "Taux OOS Site (%)",
+        "Cumul Ruptures", "Déficit Float Estimé", "Pire POS du Site"
+    ]
+    return res[cols_order]
 
 
 def compute_pos_status(
@@ -1463,7 +2104,7 @@ def compute_frequently_oos_metrics(
         cluster_expr,
         territory_expr,
         comm_expr,
-        pl.coalesce([pl.col("last_trx_time"), pl.col("snapshot_date")]).n_unique().alias("appearances"),
+        pl.col("snapshot_date").n_unique().alias("appearances"),
         pl.len().alias("raw_appearances"),
         pl.col("_ts").min().alias("min_ts"),
         pl.col("_ts").max().alias("max_ts"),
@@ -1481,7 +2122,7 @@ def compute_frequently_oos_metrics(
     latest_snap_dt = all_snaps[-1] if all_snaps else None
 
     true_apps = lf.group_by("msisdn").agg([
-        pl.coalesce([pl.col("last_trx_time"), pl.col("snapshot_date")]).n_unique().alias("total_apparitions")
+        pl.col("snapshot_date").n_unique().alias("total_apparitions")
     ])
 
     pos_summary = pos_daily.group_by("msisdn").agg([
@@ -1616,7 +2257,7 @@ def enrich_oos_with_history(df: pd.DataFrame, filters: Optional[OosHvcFilters] =
             pos_avg_daily = pos_daily_counts.group_by("msisdn").agg(pl.col("daily_app").mean().alias("avg_daily_app"))
 
             grp = all_lf.group_by("msisdn").agg([
-                pl.coalesce([pl.col("last_trx_time"), pl.col("snapshot_date")]).n_unique().alias("rupture_count"),
+                pl.col("snapshot_date").n_unique().alias("rupture_count"),
                 pl.col("_day").n_unique().alias("nb_days"),
                 pl.col("snapshot_date").max().alias("last_snap")
             ]).join(pos_avg_daily, on="msisdn", how="left").with_columns(
@@ -1684,4 +2325,59 @@ def enrich_oos_with_history(df: pd.DataFrame, filters: Optional[OosHvcFilters] =
 
     return out
 
-    return out
+
+def compute_night_pos_overview(
+    filters: OosHvcFilters,
+    segment_override: Optional[str] = None
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Retourne l'analyse des POS de nuit et les indicateurs synthétiques de cadrage."""
+    from models.night_pos_model import get_night_pos_analytics
+    from models.pos_model import get_all_pos
+
+    seg = segment_override if segment_override and segment_override != "Tous" else filters.segment_group
+    df_night = get_night_pos_analytics(
+        segment=seg,
+        zone=filters.zone,
+        territory=filters.territory,
+        cluster=filters.cluster,
+        date_start=filters.date_start,
+        date_end=filters.date_end,
+    )
+
+    # Référentiel global filtré pour calculer le parc total sous les mêmes filtres
+    ref_df = get_all_pos()
+    filtered_ref = ref_df.copy()
+    if filters.zone and filters.zone not in ("Toutes", "Tous"):
+        filtered_ref = filtered_ref[filtered_ref["zone"].astype(str).str.upper() == str(filters.zone).upper()]
+    if filters.territory and filters.territory not in ("Tous", "Toutes"):
+        filtered_ref = filtered_ref[filtered_ref["territory"].astype(str).str.upper() == str(filters.territory).upper()]
+    if filters.cluster and filters.cluster not in ("Tous", "Toutes"):
+        filtered_ref = filtered_ref[filtered_ref["cluster"].astype(str).str.upper() == str(filters.cluster).upper()]
+    if seg and seg not in ("Tous", "Toutes"):
+        s_clean = seg.replace("1-", "").replace("2-", "").replace("3-", "").strip().upper()
+        if "segment_clean" in filtered_ref.columns:
+            filtered_ref = filtered_ref[filtered_ref["segment_clean"] == s_clean]
+        elif "segment" in filtered_ref.columns:
+            filtered_ref = filtered_ref[filtered_ref["segment"].astype(str).str.upper().str.contains(s_clean)]
+
+    total_parc = len(filtered_ref)
+    nb_night = len(df_night) if not df_night.empty else 0
+    taux_night = (nb_night / total_parc * 100.0) if total_parc > 0 else 0.0
+
+    nb_oos_night = 0
+    taux_oos_night = 0.0
+    vol_total_night = 0
+    if not df_night.empty:
+        nb_oos_night = int((df_night["Ruptures Nuit (7j)"] > 0).sum())
+        taux_oos_night = (nb_oos_night / nb_night * 100.0) if nb_night > 0 else 0.0
+        vol_total_night = int(df_night["Volumétrie Nocturne (FCFA)"].sum())
+
+    kpis = {
+        "total_parc": total_parc,
+        "nb_night_pos": nb_night,
+        "taux_night_pos": taux_night,
+        "nb_oos_night": nb_oos_night,
+        "taux_oos_night": taux_oos_night,
+        "vol_total_night": vol_total_night,
+    }
+    return df_night, kpis

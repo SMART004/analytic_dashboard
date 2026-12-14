@@ -96,6 +96,7 @@ from models.performance_polars import (
     compute_hvc_others_polars,
     compute_pr_portfolio_metrics,
 )
+from services.offline_data import get_offline_bundle
 
 # ---------------------------------------------------------------------------
 # Configuration par segment
@@ -280,13 +281,18 @@ def build_performance_context(
     others_set = get_mvc_lvc_msisdns() if _SEGMENT_HVC_OTHERS_SPLIT[segment] else set()
 
     if segment == "pr_caisse":
-        performance_conn = get_connection()
-        try:
+        if get_offline_bundle() is not None:
             hvc_others = compute_pr_portfolio_metrics(
-                tx, hvc_set, others_set, filters.start_date, filters.end_date, performance_conn
+                tx, hvc_set, others_set, filters.start_date, filters.end_date, None
             )
-        finally:
-            performance_conn.close()
+        else:
+            performance_conn = get_connection()
+            try:
+                hvc_others = compute_pr_portfolio_metrics(
+                    tx, hvc_set, others_set, filters.start_date, filters.end_date, performance_conn
+                )
+            finally:
+                performance_conn.close()
     else:
         hvc_others = compute_hvc_others_polars(tx, hvc_set, others_set, split=_SEGMENT_HVC_OTHERS_SPLIT[segment])
         if segment == "cds" and not tx.empty:
@@ -1531,9 +1537,31 @@ def build_unserved_pos_export(
             tx = tx[tx["Actor_MSISDN"] == clean_actor]
 
     # Référentiel POS
-    conn = get_connection()
-    try:
-        ref_pos_df = pd.read_sql_query("""
+    offline_bundle = get_offline_bundle()
+    if offline_bundle is not None:
+        ref_pos_df = offline_bundle.tables.get("pos_referentiel", pd.DataFrame()).copy()
+        if "agent_msisdn" not in ref_pos_df.columns:
+            ref_pos_df["agent_msisdn"] = None
+        aliases = {
+            "agent_msisdn": "pos_msisdn",
+            "full_name": "pos_name",
+            "zone_centre": "zone_centre",
+            "zone_territoire": "zone_territoire",
+            "zone_sa": "zone_sa",
+            "secteur_cluster": "secteur_cluster",
+            "segment_group": "segment_group",
+            "site_key": "site_key",
+        }
+        ref_pos_df = ref_pos_df.rename(columns=aliases)
+        if "site" not in ref_pos_df.columns:
+            ref_pos_df["site"] = ref_pos_df.get("site_key", "")
+        if "clean_pos" not in ref_pos_df.columns:
+            ref_pos_df["clean_pos"] = ref_pos_df["pos_msisdn"].map(clean_phone)
+        ref_pos_df = ref_pos_df.drop_duplicates("clean_pos", keep="last")
+    else:
+        conn = get_connection()
+        try:
+            ref_pos_df = pd.read_sql_query("""
             SELECT 
                 TRIM(p.agent_msisdn) AS pos_msisdn,
                 MAX(p.full_name) AS pos_name,
@@ -1547,11 +1575,12 @@ def build_unserved_pos_export(
             LEFT JOIN sites s ON p.site_key = s.site_key
             WHERE p.agent_msisdn IS NOT NULL AND TRIM(p.agent_msisdn) <> ''
             GROUP BY TRIM(p.agent_msisdn)
-        """, conn)
-    finally:
-        conn.close()
+            """, conn)
+        finally:
+            conn.close()
 
-    ref_pos_df["clean_pos"] = ref_pos_df["pos_msisdn"].map(clean_phone)
+    if "clean_pos" not in ref_pos_df.columns:
+        ref_pos_df["clean_pos"] = ref_pos_df["pos_msisdn"].map(clean_phone)
     pos_lookup = {r["clean_pos"]: r for r in ref_pos_df.to_dict("records")}
 
     has_manual = manual_mapping is not None and isinstance(manual_mapping, pd.DataFrame) and not manual_mapping.empty

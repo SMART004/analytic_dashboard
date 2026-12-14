@@ -3,11 +3,25 @@ import sqlite3
 import pandas as pd
 from typing import Optional, Set, Dict, Any
 from models.db import get_connection
+from services.offline_data import get_offline_bundle
 from utils.helpers import clean_phone
 
 
 def get_all_commerciaux(conn: Optional[sqlite3.Connection] = None) -> pd.DataFrame:
     """Retourne le référentiel commercial sous forme de DataFrame."""
+    bundle = get_offline_bundle()
+    if bundle is not None:
+        frame = bundle.tables.get("commercial_referentiel", pd.DataFrame()).copy()
+        for column in ("ccial_msisdn", "nom_ccial", "zone_centre", "zone_territoire", "zone_sa"):
+            if column not in frame.columns:
+                frame[column] = None
+        return frame.rename(columns={
+            "ccial_msisdn": "Ccial_MSISDN",
+            "nom_ccial": "Nom_Ccial",
+            "zone_centre": "Zone_Centre",
+            "zone_territoire": "Zone_Territoire",
+            "zone_sa": "Zone_SA",
+        })
     close = False
     if conn is None:
         conn = get_connection()
@@ -27,6 +41,16 @@ def get_all_commerciaux(conn: Optional[sqlite3.Connection] = None) -> pd.DataFra
 
 def get_exclusions(conn: Optional[sqlite3.Connection] = None, category: Optional[str] = None) -> pd.DataFrame:
     """Retourne le référentiel des exclusions (comptes internes)."""
+    bundle = get_offline_bundle()
+    if bundle is not None:
+        frame = bundle.tables.get("exclusions", pd.DataFrame()).copy()
+        required = ["msisdn", "category", "label", "territoire", "localisation"]
+        for column in required:
+            if column not in frame.columns:
+                frame[column] = None
+        if category:
+            frame = frame[frame["category"].astype(str) == category]
+        return frame[required]
     close = False
     if conn is None:
         conn = get_connection()
@@ -45,6 +69,12 @@ def get_exclusions(conn: Optional[sqlite3.Connection] = None, category: Optional
 
 def get_global_excluded_numbers(conn: Optional[sqlite3.Connection] = None, categories: Optional[list[str]] = None) -> Set[str]:
     """Retourne l'ensemble unifié des numéros exclus (comptes internes)."""
+    bundle = get_offline_bundle()
+    if bundle is not None:
+        frame = get_exclusions(category=None)
+        if categories and "category" in frame.columns:
+            frame = frame[frame["category"].isin(categories)]
+        return {phone for phone in frame["msisdn"].map(clean_phone).dropna() if phone}
     close = False
     if conn is None:
         conn = get_connection()

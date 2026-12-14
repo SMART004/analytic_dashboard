@@ -5,6 +5,7 @@ block_cipher = None
 
 added_files = [
         ('C:/Users/marc.siewe/Documents/analytic_dashboard/app.py', '.'),
+        ('C:/Users/marc.siewe/Documents/analytic_dashboard/app_files_only.py', '.'),
         ('C:/Users/marc.siewe/Documents/analytic_dashboard/config.py', '.'),
         ('C:/Users/marc.siewe/Documents/analytic_dashboard/models/schema.sql', 'models'),
         ('C:/Users/marc.siewe/Documents/analytic_dashboard/models', 'models'),

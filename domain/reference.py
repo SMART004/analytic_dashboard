@@ -26,6 +26,15 @@ def collect_clean_numbers(df, columns):
     return numbers
 
 
+def _first_existing_case_insensitive(columns, candidates):
+    normalized = {str(col).strip().lower(): col for col in columns}
+    for candidate in candidates:
+        found = normalized.get(str(candidate).strip().lower())
+        if found is not None:
+            return found
+    return None
+
+
 def normalize_commercial_reference(comm_df):
     """Normalize the commercial reference once for all transaction pages."""
     if comm_df is None or comm_df.empty:
@@ -36,10 +45,20 @@ def normalize_commercial_reference(comm_df):
     comm = comm_df.copy()
     comm.columns = [str(col).strip() for col in comm.columns]
 
-    if COMMERCIAL_ID_COL not in comm.columns:
-        comm[COMMERCIAL_ID_COL] = pd.NA
-    if COMMERCIAL_NAME_COL not in comm.columns:
-        comm[COMMERCIAL_NAME_COL] = pd.NA
+    candidates_map = {
+        COMMERCIAL_ID_COL: ["Ccial_MSISDN", "Commercial_MSISDN", "MSISDN", "NUM", "Numero", "Agent MSISDN", "Phone"],
+        COMMERCIAL_NAME_COL: ["Nom_Ccial", "Nom commercial", "Nom_Commercial", "Commercial", "Nom", "Name"],
+        "Zone_Centre": ["Zone_Centre", "Centre_Maitre", "Centre", "centre", "zone_centre", "Zone", "zone"],
+        "Zone_Territoire": ["Zone_Territoire", "Territoire", "territoire", "Territory", "territory", "zone_territoire"],
+        "Zone_SA": ["Zone_SA", "zone_sa", "sa_incharge", "SA", "sa", "Zone_SA_Normalisee"],
+    }
+    for target_col, col_candidates in candidates_map.items():
+        if target_col not in comm.columns or comm[target_col].isna().all():
+            matched = _first_existing_case_insensitive(comm.columns, col_candidates)
+            if matched:
+                comm[target_col] = comm[matched]
+            elif target_col not in comm.columns:
+                comm[target_col] = pd.NA
 
     comm[COMMERCIAL_ID_COL] = comm[COMMERCIAL_ID_COL].apply(clean_phone)
     comm[COMMERCIAL_NAME_COL] = (

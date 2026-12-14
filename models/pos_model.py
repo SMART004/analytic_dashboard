@@ -4,6 +4,7 @@ import pandas as pd
 from typing import Optional
 import streamlit as st
 from models.db import get_connection
+from services.offline_data import get_offline_bundle
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -18,6 +19,13 @@ def _fetch_all_sites() -> pd.DataFrame:
 
 def get_all_sites(conn: Optional[sqlite3.Connection] = None) -> pd.DataFrame:
     """Récupère tous les sites de la table sites."""
+    bundle = get_offline_bundle()
+    if bundle is not None:
+        frame = bundle.tables.get("sites", pd.DataFrame()).copy()
+        for column in ("site_key", "sitename", "zone_new", "territory_correct", "isl_terr", "quartier", "dsm_name"):
+            if column not in frame.columns:
+                frame[column] = None
+        return frame
     if conn is None:
         return _fetch_all_sites()
     query = "SELECT site_key, sitename, zone_new, territory_correct, isl_terr, quartier, dsm_name FROM sites"
@@ -85,6 +93,31 @@ def get_all_pos(
     conn: Optional[sqlite3.Connection] = None,
 ) -> pd.DataFrame:
     """Récupère les POS/agents filtrés, jointés avec sites."""
+    bundle = get_offline_bundle()
+    if bundle is not None:
+        frame = bundle.tables.get("pos_referentiel", pd.DataFrame()).copy()
+        aliases = {
+            "zone_centre": "zone", "zone_territoire": "territory", "zone_sa": "sa_incharge",
+            "secteur_cluster": "quartier", "segment_group": "segment_group",
+            "site_key": "site_key", "full_name": "full_name", "agent_msisdn": "agent_msisdn",
+        }
+        frame = frame.rename(columns=aliases)
+        for column in ("agent_msisdn", "source_master", "full_name", "zone", "territory", "sa_incharge", "quartier", "site_key", "segment_group", "day_target", "oos_target"):
+            if column not in frame.columns:
+                frame[column] = None
+        frame["Zone_SA_Normalisee"] = frame["sa_incharge"]
+        frame["sitename"] = frame["site_key"]
+        filters = (
+            ("source_master", source_master),
+            ("zone", zone_centre),
+            ("sa_incharge", zone_sa),
+            ("territory", territory),
+            ("segment_group", segment),
+        )
+        for column, selected in filters:
+            if selected and selected not in ("Tous", "Toutes"):
+                frame = frame[frame[column].astype(str).str.casefold() == str(selected).casefold()]
+        return frame
     if conn is None:
         return _fetch_all_pos(source_master, zone_centre, zone_sa, territory, segment)
 
@@ -185,6 +218,22 @@ def get_pos_referentiel_count(
     conn: Optional[sqlite3.Connection] = None,
 ) -> int:
     """Compte les POS du référentiel avec les mêmes filtres que listing_oos."""
+    bundle = get_offline_bundle()
+    if bundle is not None:
+        frame = bundle.tables.get("pos_referentiel", pd.DataFrame())
+        if frame.empty:
+            return 0
+        filters = (
+            ("zone_centre", zone),
+            ("zone_territoire", territory),
+            ("secteur_cluster", cluster),
+            ("zone_sa", zone_sa),
+            ("segment_group", segment_group),
+        )
+        for column, selected in filters:
+            if selected and selected not in ("Tous", "Toutes", "") and column in frame.columns:
+                frame = frame[frame[column].astype(str).str.casefold() == str(selected).casefold()]
+        return int(frame["agent_msisdn"].dropna().nunique()) if "agent_msisdn" in frame.columns else len(frame)
     if conn is None:
         return _fetch_pos_referentiel_count(zone, territory, cluster, zone_sa, segment_group)
 

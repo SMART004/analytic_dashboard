@@ -4,6 +4,76 @@ import pandas as pd
 from typing import Optional, List
 import streamlit as st
 from models.db import get_connection
+from services.offline_data import get_offline_bundle
+
+
+def _offline_oos_frame() -> pd.DataFrame | None:
+    bundle = get_offline_bundle()
+    if bundle is None:
+        return None
+    frame = bundle.tables.get("oos_history", pd.DataFrame()).copy()
+    pos = bundle.tables.get("pos_referentiel", pd.DataFrame())
+    if not frame.empty and not pos.empty and "agent_msisdn" in pos.columns:
+        columns = [column for column in ("agent_msisdn", "zone_sa") if column in pos.columns]
+        mapping = pos[columns].drop_duplicates("agent_msisdn").rename(
+            columns={"agent_msisdn": "msisdn", "zone_sa": "_ref_zone_sa"}
+        )
+        frame = frame.merge(mapping, on="msisdn", how="left")
+        if "zone_sa" in frame.columns:
+            frame["zone_sa"] = frame["zone_sa"].fillna(frame["_ref_zone_sa"])
+        else:
+            frame["zone_sa"] = frame["_ref_zone_sa"]
+        frame = frame.drop(columns=["_ref_zone_sa"], errors="ignore")
+    return frame
+
+
+def _filter_offline_oos(
+    frame: pd.DataFrame,
+    snapshot_date: Optional[str] = None,
+    date_start: Optional[str] = None,
+    date_end: Optional[str] = None,
+    zone: Optional[str] = None,
+    zone_sa: Optional[str] = None,
+    territory: Optional[str] = None,
+    cluster: Optional[str] = None,
+    segment_group: Optional[str] = None,
+    sitename: Optional[str] = None,
+    is_oos: Optional[int] = None,
+    hour_min: Optional[int] = None,
+    hour_max: Optional[int] = None,
+) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    result = frame.copy()
+    timestamps = pd.to_datetime(result["snapshot_date"], errors="coerce")
+    if snapshot_date:
+        result = result[result["snapshot_date"].astype(str) == str(snapshot_date)]
+        timestamps = pd.to_datetime(result["snapshot_date"], errors="coerce")
+    if date_start:
+        result = result[timestamps >= pd.to_datetime(date_start)]
+        timestamps = pd.to_datetime(result["snapshot_date"], errors="coerce")
+    if date_end:
+        end = pd.to_datetime(date_end)
+        if len(str(date_end)) <= 10:
+            end = end + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+        result = result[timestamps <= end]
+        timestamps = pd.to_datetime(result["snapshot_date"], errors="coerce")
+    for column, selected in (("zone", zone), ("zone_sa", zone_sa), ("territory", territory), ("cluster", cluster), ("segment_group", segment_group)):
+        if selected and selected not in ("Tous", "Toutes", "") and column in result.columns:
+            result = result[result[column].astype(str).str.casefold() == str(selected).casefold()]
+            timestamps = pd.to_datetime(result["snapshot_date"], errors="coerce")
+    if sitename and sitename not in ("Tous", "Toutes") and "site_key" in result.columns:
+        result = result[result["site_key"].astype(str) == str(sitename)]
+        timestamps = pd.to_datetime(result["snapshot_date"], errors="coerce")
+    if is_oos is not None and "is_oos" in result.columns:
+        result = result[pd.to_numeric(result["is_oos"], errors="coerce").fillna(0).astype(int) == is_oos]
+    if hour_min is not None or hour_max is not None:
+        hours = timestamps.dt.hour
+        result = result[hours.between(0 if hour_min is None else hour_min, 23 if hour_max is None else hour_max)]
+    result = result.copy()
+    result["sitename"] = result.get("site_key", pd.Series("", index=result.index))
+    result["locality"] = result["sitename"]
+    return result.reset_index(drop=True)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -46,6 +116,20 @@ def _fetch_oos_filter_options() -> dict:
 
 def get_oos_filter_options(conn: Optional[sqlite3.Connection] = None) -> dict:
     """Dernier snapshot disponible + listes de filtres geo/segment/SA pour la vue OOS."""
+    offline = _offline_oos_frame()
+    if offline is not None:
+        snapshots = offline["snapshot_date"].dropna().astype(str) if "snapshot_date" in offline.columns else pd.Series(dtype=str)
+        distinct = lambda column: sorted(offline[column].dropna().astype(str).str.strip().loc[lambda values: values.ne("")].unique().tolist()) if column in offline.columns else []
+        return {
+            "latest_snapshot_date": snapshots.max() if not snapshots.empty else None,
+            "min_date": snapshots.min()[:10] if not snapshots.empty else None,
+            "max_date": snapshots.max()[:10] if not snapshots.empty else None,
+            "zone": distinct("zone"),
+            "territory": distinct("territory"),
+            "cluster": distinct("cluster"),
+            "zone_sa": distinct("zone_sa"),
+            "segment_group": distinct("segment_group"),
+        }
     if conn is None:
         return _fetch_oos_filter_options()
     cursor = conn.cursor()
@@ -177,6 +261,14 @@ def get_latest_snapshot_in_range(
     hour_max: int = 23,
 ) -> Optional[str]:
     """Trouve le snapshot le plus récent correspondant à la plage de dates et d'heures."""
+    offline = _offline_oos_frame()
+    if offline is not None:
+        filtered = _filter_offline_oos(
+            offline, date_start=date_start, date_end=date_end,
+            hour_min=hour_min, hour_max=hour_max,
+        )
+        snapshots = filtered["snapshot_date"].dropna().astype(str) if "snapshot_date" in filtered.columns else pd.Series(dtype=str)
+        return snapshots.max() if not snapshots.empty else None
     conn = get_connection()
     try:
         where = ["1=1"]
@@ -218,6 +310,14 @@ def get_oos_listing(
     conn: Optional[sqlite3.Connection] = None,
 ) -> pd.DataFrame:
     """Récupère les données listing_oos avec enrichissement du nom de site (sitename/locality)."""
+    offline = _offline_oos_frame()
+    if offline is not None:
+        return _filter_offline_oos(
+            offline, snapshot_date=snapshot_date, date_start=date_start,
+            date_end=date_end, zone=zone, zone_sa=zone_sa,
+            territory=territory, cluster=cluster, segment_group=segment_group,
+            sitename=sitename, is_oos=is_oos, hour_min=hour_min, hour_max=hour_max,
+        )
     if conn is None:
         return _fetch_oos_listing(
             snapshot_date=snapshot_date,
@@ -314,6 +414,16 @@ def get_oos_average_frequency(
     date_end: Optional[str] = None,
 ) -> float:
     """Calcule la fréquence OOS moyenne directement via SQLite sans charger les lignes en RAM."""
+    offline = _offline_oos_frame()
+    if offline is not None:
+        filtered = _filter_offline_oos(
+            offline, date_start=date_start, date_end=date_end,
+            zone=zone, zone_sa=zone_sa, territory=territory, cluster=cluster,
+        )
+        if filtered.empty:
+            return 0.0
+        counts = filtered.groupby("msisdn")["snapshot_date"].nunique()
+        return round(float(counts.mean()), 1) if not counts.empty else 0.0
     conn = get_connection()
     try:
         where_clauses = ["1=1"]
@@ -362,6 +472,18 @@ def get_oos_progression_series(
     hour_max: Optional[int] = None,
 ) -> pd.DataFrame:
     """Agrégation horaire ultra-rapide directement en SQLite pour la série temporelle de progression."""
+    offline = _offline_oos_frame()
+    if offline is not None:
+        filtered = _filter_offline_oos(
+            offline, date_start=date_start, date_end=date_end,
+            zone=zone, territory=territory, cluster=cluster,
+            segment_group=segment_group, hour_min=hour_min, hour_max=hour_max,
+        )
+        if filtered.empty:
+            return pd.DataFrame(columns=["d", "h", "nb"])
+        timestamps = pd.to_datetime(filtered["snapshot_date"], errors="coerce")
+        filtered = filtered.assign(d=timestamps.dt.strftime("%Y-%m-%d"), h=timestamps.dt.hour)
+        return filtered.groupby(["d", "h"])["msisdn"].nunique().reset_index(name="nb").sort_values(["d", "h"])
     conn = get_connection()
     try:
         where_clauses = ["1=1"]
@@ -417,6 +539,26 @@ def get_hvc_frequently_oos_data(
     min_snapshots: int = 2,
 ) -> pd.DataFrame:
     """Agrège les POS HVC fréquemment en rupture directement en base SQLite."""
+    offline = _offline_oos_frame()
+    if offline is not None:
+        filtered = _filter_offline_oos(offline, zone=zone, territory=territory, cluster=cluster)
+        if filtered.empty or "segment_group" not in filtered.columns:
+            return pd.DataFrame()
+        filtered = filtered[filtered["segment_group"].astype(str).str.upper().str.contains("HVC", na=False)]
+        if filtered.empty:
+            return pd.DataFrame()
+        grouped = filtered.groupby("msisdn").agg(
+            nb_snapshots_oos=("snapshot_date", "nunique"),
+            pct_oos_moy=("oos_pct", "mean"),
+            last_snapshot_date=("snapshot_date", "max"),
+            territory=("territory", "last"),
+            cluster=("cluster", "last"),
+            segment_group=("segment_group", "last"),
+        ).reset_index()
+        grouped["pct_oos_moy"] = grouped["pct_oos_moy"].round(1)
+        return grouped[grouped["nb_snapshots_oos"] >= min_snapshots].sort_values(
+            ["nb_snapshots_oos", "pct_oos_moy"], ascending=[False, False]
+        ).reset_index(drop=True)
     conn = get_connection()
     try:
         where_clauses = ["UPPER(segment_group) LIKE '%HVC%'"]
@@ -460,6 +602,12 @@ def get_oos_history_for_msisdns(
     """Charge l'historique de snapshots UNIQUEMENT pour la liste des POS demandés (léger en mémoire)."""
     if not msisdns:
         return pd.DataFrame()
+    offline = _offline_oos_frame()
+    if offline is not None:
+        selected = _filter_offline_oos(offline, date_start=date_start, date_end=date_end)
+        return selected[selected["msisdn"].astype(str).isin({str(value) for value in msisdns})][
+            ["msisdn", "snapshot_date", "last_trx_time"]
+        ].reset_index(drop=True)
     conn = get_connection()
     try:
         where_clauses = []
@@ -500,6 +648,16 @@ def get_oos_history_for_msisdns(
 
 def get_oos_snapshot_options(conn: Optional[sqlite3.Connection] = None) -> list[dict]:
     """Retourne les snapshots OOS disponibles, du plus récent au plus ancien."""
+    offline = _offline_oos_frame()
+    if offline is not None:
+        if offline.empty or "snapshot_date" not in offline.columns:
+            return []
+        counts = offline.groupby("snapshot_date").size().sort_index(ascending=False)
+        return [
+            {"snapshot_date": str(snapshot_date), "row_count": int(row_count)}
+            for snapshot_date, row_count in counts.items()
+        ]
+
     should_close = conn is None
     if conn is None:
         conn = get_connection()
@@ -558,6 +716,67 @@ def find_frequent_commercial_for_unassigned_pos(
             "agent_msisdn", "ccial_deduit_msisdn", 
             "commercial_deduit", "type_acteur", "zone_sa_deduite", "nb_trx"
         ])
+
+    bundle = get_offline_bundle()
+    if bundle is not None:
+        frames = [frame for frame in bundle.transactions.values() if isinstance(frame, pd.DataFrame) and not frame.empty]
+        if not frames:
+            return pd.DataFrame(columns=[
+                "agent_msisdn", "ccial_deduit_msisdn",
+                "commercial_deduit", "type_acteur", "zone_sa_deduite", "nb_trx"
+            ])
+        tx = pd.concat(frames, ignore_index=True, sort=False)
+        if not {"From_clean", "To_clean"}.issubset(tx.columns):
+            return pd.DataFrame()
+        target_set = {str(value).strip() for value in unassigned_msisdns}
+        tx = tx[tx["To_clean"].astype(str).str.strip().isin(target_set)].copy()
+        tx = tx[tx.get("Type", pd.Series("", index=tx.index)).astype(str).str.lower().eq("transfer")]
+        if tx.empty:
+            return pd.DataFrame()
+
+        commercials = bundle.tables.get("commercial_referentiel", pd.DataFrame())
+        pr_refs = bundle.tables.get("pr_referentiel", pd.DataFrame())
+        pos_refs = bundle.tables.get("pos_referentiel", pd.DataFrame())
+        comm_map = commercials.set_index("ccial_msisdn").to_dict("index") if not commercials.empty and "ccial_msisdn" in commercials.columns else {}
+        pr_map = pr_refs.set_index("msisdn_pr").to_dict("index") if not pr_refs.empty and "msisdn_pr" in pr_refs.columns else {}
+        pos_map = pos_refs.set_index("agent_msisdn").to_dict("index") if not pos_refs.empty and "agent_msisdn" in pos_refs.columns else {}
+        tx["_date"] = pd.to_datetime(tx.get("Date"), errors="coerce")
+        grouped = tx.groupby(["To_clean", "From_clean"], dropna=False).agg(
+            nb_trx=("From_clean", "size"), max_tx_date=("_date", "max"),
+        ).reset_index()
+        grouped = grouped.sort_values(["To_clean", "nb_trx", "max_tx_date"], ascending=[True, False, False])
+        best = grouped.drop_duplicates("To_clean", keep="first")
+        rows = []
+        for _, row in best.iterrows():
+            actor = str(row["From_clean"])
+            if actor in comm_map:
+                reference = comm_map[actor]
+                actor_name = reference.get("nom_ccial")
+                actor_type = "Commercial"
+                zone_sa = reference.get("zone_sa")
+            elif actor in pr_map:
+                reference = pr_map[actor]
+                actor_name = reference.get("nom")
+                actor_type = "PR / Caisse"
+                zone_sa = reference.get("territoire")
+            elif actor in pos_map:
+                reference = pos_map[actor]
+                actor_name = reference.get("full_name")
+                actor_type = "POS"
+                zone_sa = reference.get("zone_sa")
+            else:
+                actor_name = None
+                actor_type = "Inconnu"
+                zone_sa = "N/A"
+            rows.append({
+                "agent_msisdn": row["To_clean"],
+                "ccial_deduit_msisdn": actor,
+                "commercial_deduit": actor_name or "Inconnu",
+                "type_acteur": actor_type,
+                "zone_sa_deduite": zone_sa or "N/A",
+                "nb_trx": int(row["nb_trx"]),
+            })
+        return pd.DataFrame(rows)
 
     should_close = False
     if conn is None:

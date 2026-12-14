@@ -5,7 +5,7 @@ from io import BytesIO
 import pandas as pd
 import streamlit as st
 
-from utils.helpers import clean_phone, load_file
+from utils.helpers import clean_phone, load_file, to_excel
 from utils.turso_storage import load_setting
 from domain.reference import normalize_commercial_reference
 
@@ -124,12 +124,20 @@ def _prepare_commercials(comm_config):
     comm["Commercial_MSISDN"] = comm["Ccial_MSISDN"]
     comm = comm[comm["Commercial_MSISDN"].notna()].copy()
 
-    for col in ["Zone_Territoire", "Zone_SA"]:
+    for col in ["Zone_Centre", "Zone_Territoire", "Zone_SA"]:
         if col not in comm.columns:
             comm[col] = "N/A"
+        else:
+            comm[col] = (
+                comm[col]
+                .fillna("N/A")
+                .astype(str)
+                .str.strip()
+                .replace({"": "N/A", "nan": "N/A", "None": "N/A", "<NA>": "N/A"})
+            )
 
     return comm[
-        ["Commercial_MSISDN", "Nom_Ccial", "Zone_Territoire", "Zone_SA"]
+        ["Commercial_MSISDN", "Nom_Ccial", "Zone_Centre", "Zone_Territoire", "Zone_SA"]
     ].drop_duplicates(subset=["Commercial_MSISDN"])
 
 
@@ -171,20 +179,33 @@ def _export_images_by_commercial(display_df):
         st.warning("Aucune donnee a capturer.")
         return
 
+    try:
+        import dataframe_image as dfi
+    except ImportError:
+        st.error("Le module dataframe-image n'est pas installe. Capture d'image indisponible.")
+        return
+
     export_folder = "exports_pos_from_commerciaux"
     os.makedirs(export_folder, exist_ok=True)
 
     for file_name in os.listdir(export_folder):
         file_path = os.path.join(export_folder, file_name)
         if os.path.isfile(file_path):
-            os.remove(file_path)
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
 
-    for commercial, group in display_df.groupby("Commercial", dropna=False):
-        commercial_name = _safe_export_name(commercial, max_length=80)
-        export_df = group.copy()
-        file_name = f"{commercial_name}.png"
-        file_path = os.path.join(export_folder, file_name)
-        dfi.export(_style_assignments(export_df), file_path, table_conversion="chrome")
+    with st.spinner("Generation des images par commercial..."):
+        for commercial, group in display_df.groupby("Commercial", dropna=False):
+            commercial_name = _safe_export_name(commercial, max_length=80)
+            export_df = group.copy()
+            file_name = f"{commercial_name}.png"
+            file_path = os.path.join(export_folder, file_name)
+            try:
+                dfi.export(_style_assignments(export_df), file_path, table_conversion="chrome")
+            except Exception as exc:
+                st.warning(f"Impossible de generer l'image pour {commercial}: {exc}")
 
     zip_path = os.path.join(export_folder, "POS_attribues_commerciaux.zip")
     with zipfile.ZipFile(zip_path, "w") as zip_file:
@@ -192,13 +213,14 @@ def _export_images_by_commercial(display_df):
             if file_name.endswith(".png"):
                 zip_file.write(os.path.join(export_folder, file_name), arcname=file_name)
 
-    with open(zip_path, "rb") as zip_file:
-        st.download_button(
-            "Telecharger images par commercial (ZIP)",
-            zip_file,
-            "POS_attribues_commerciaux.zip",
-            "application/zip",
-        )
+    if os.path.exists(zip_path):
+        with open(zip_path, "rb") as zip_file:
+            st.download_button(
+                "Telecharger images par commercial (ZIP)",
+                zip_file.read(),
+                "POS_attribues_commerciaux_images.zip",
+                "application/zip",
+            )
 
 
 def _export_excel_by_commercial(display_df):
@@ -367,15 +389,16 @@ def show_pos_from_commerciaux():
             st.warning("Aucune transaction Commercial -> POS trouvee avec les fichiers charges.")
             st.stop()
 
+        st.subheader("Filtres avant attribution")
         if "Date_only" in trans_df.columns and trans_df["Date_only"].notna().any():
             min_date = trans_df["Date_only"].min()
             max_date = trans_df["Date_only"].max()
-            date_range = st.sidebar.date_input(
-                "Periode",
+            date_range = st.date_input(
+                "Dates des transactions (début - fin)",
                 value=(min_date, max_date),
                 min_value=min_date,
                 max_value=max_date,
-                key="pos_from_commerciaux_date",
+                key="pos_from_commerciaux_date_range",
             )
             if len(date_range) == 2:
                 start_date, end_date = date_range
@@ -383,6 +406,18 @@ def show_pos_from_commerciaux():
                     (trans_df["Date_only"] >= start_date) &
                     (trans_df["Date_only"] <= end_date)
                 ].copy()
+
+        commercial_filters = [
+            ("Zone_Centre", "Centre du commercial", "pos_from_commerciaux_centre"),
+            ("Zone_Territoire", "Territoire du commercial", "pos_from_commerciaux_territoire"),
+            ("Zone_SA", "Zone SA du commercial", "pos_from_commerciaux_zone_sa"),
+        ]
+        filter_columns = st.columns(len(commercial_filters))
+        for filter_column, (column, label, key) in zip(filter_columns, commercial_filters):
+            options = ["Tous"] + sorted(trans_df[column].dropna().astype(str).unique().tolist())
+            selected = filter_column.selectbox(label, options, key=key)
+            if selected != "Tous":
+                trans_df = trans_df[trans_df[column].astype(str) == selected].copy()
 
         segment_list = ["Tous"] + sorted(
             trans_df["Segment Group"].dropna().astype(str).unique().tolist()
@@ -416,6 +451,7 @@ def show_pos_from_commerciaux():
             [
                 "Nom_Ccial",
                 "Commercial_MSISDN",
+                "Zone_Centre",
                 "Zone_Territoire",
                 "Zone_SA",
                 "POS_MSISDN",
@@ -454,13 +490,16 @@ def show_pos_from_commerciaux():
         "Nom_Ccial": "Commercial",
         "Commercial_MSISDN": "Numero commercial",
         "POS_MSISDN": "Numero POS",
+        "Zone_Centre": "Centre Commercial",
+        "Zone_Territoire": "Territoire Commercial",
+        "Zone_SA": "Zone SA Commercial",
     })
 
     st.metric("POS attribues", display_df["Numero POS"].nunique())
     st.metric("Commerciaux identifies", display_df["Commercial"].nunique())
 
     summary_df = display_df.groupby(
-        ["Commercial"],
+        ["Commercial", "Centre Commercial", "Territoire Commercial", "Zone SA Commercial"],
         dropna=False,
     ).agg(
         **{
@@ -471,6 +510,10 @@ def show_pos_from_commerciaux():
 
     final_columns = [
         "Commercial",
+        "Numero commercial",
+        "Centre Commercial",
+        "Territoire Commercial",
+        "Zone SA Commercial",
         "Numero POS",
         "Nom POS",
         "Locality",

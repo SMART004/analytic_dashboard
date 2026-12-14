@@ -37,6 +37,7 @@ def generate_spec_file() -> Path:
 
     datas = [
         (str(BASE_DIR / "app.py"), "."),
+        (str(BASE_DIR / "app_files_only.py"), "."),
         (str(BASE_DIR / "config.py"), "."),
         (str(BASE_DIR / "models" / "schema.sql"), "models"),
         (str(BASE_DIR / "models"), "models"),
@@ -214,6 +215,16 @@ def run_build() -> int:
     bat_content = f"@echo off\r\ncd /d \"%~dp0\"\r\nstart \"\" \"{OUTPUT_NAME}.exe\"\r\n"
     with open(dist_app / f"Lancer_{OUTPUT_NAME}.bat", "w", encoding="utf-8") as f:
         f.write(bat_content)
+
+    offline_bat_content = (
+        "@echo off\r\n"
+        "cd /d \"%~dp0\"\r\n"
+        "set \"APP_FILES_ONLY=1\"\r\n"
+        "set \"APP_SCRIPT=app_files_only.py\"\r\n"
+        f"start \"\" \"{OUTPUT_NAME}.exe\"\r\n"
+    )
+    with open(dist_app / "Lancer_Hors_DB.bat", "w", encoding="utf-8") as f:
+        f.write(offline_bat_content)
 
     print("=" * 65)
     print("[+] Paquet distribuable pret !")

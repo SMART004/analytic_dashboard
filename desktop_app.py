@@ -93,7 +93,8 @@ def run_server_mode(port: int) -> int:
 
     from streamlit.web import cli as stcli
 
-    app_path = str(APP_DIR / "app.py")
+    app_script = os.getenv("APP_SCRIPT", "app.py")
+    app_path = str(APP_DIR / app_script)
     sys.argv = [
         "streamlit",
         "run",

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Optional
 
 import pandas as pd
@@ -235,14 +235,33 @@ def _parse_date(value: Any) -> Optional[date]:
     return parsed.date()
 
 
+def _format_date_val(val: Any) -> Optional[str]:
+    if val is None or pd.isna(val):
+        return None
+    if isinstance(val, (datetime, date)):
+        return val.strftime("%Y-%m-%d")
+    try:
+        ts = pd.to_datetime(val, errors="coerce")
+        if pd.isna(ts):
+            return None
+        return ts.strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
 def _date_range_to_strings(value: Any) -> tuple[Optional[str], Optional[str]]:
-    if isinstance(value, tuple) and len(value) == 2:
-        return value[0].isoformat(), value[1].isoformat()
-    if isinstance(value, list) and len(value) == 2:
-        return value[0].isoformat(), value[1].isoformat()
-    if isinstance(value, date):
-        return value.isoformat(), value.isoformat()
-    return None, None
+    if not value:
+        return None, None
+    if isinstance(value, (tuple, list)):
+        if len(value) == 0:
+            return None, None
+        if len(value) == 1:
+            start = end = value[0]
+        else:
+            start, end = value[0], value[1]
+    else:
+        start = end = value
+    return _format_date_val(start), _format_date_val(end)
 
 
 def _fmt_int(value: Any) -> str:

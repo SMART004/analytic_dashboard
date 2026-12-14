@@ -9,6 +9,7 @@ import pandas as pd
 import polars as pl
 
 from models.db import get_connection
+from services.offline_data import get_offline_bundle
 from utils.helpers import clean_phone
 
 
@@ -138,7 +139,7 @@ def compute_pr_portfolio_metrics(
     others_set: set[str],
     start_date: Optional[str],
     end_date: Optional[str],
-    conn: sqlite3.Connection,
+    conn: Optional[sqlite3.Connection],
 ) -> pd.DataFrame:
     """Compute PR KPIs from the assigned portfolio and expose out-of-portfolio activity."""
     work = _tx_frame(transactions)
@@ -173,27 +174,52 @@ def compute_pr_portfolio_metrics(
         ]
     )
 
-    # 2. Lecture du mapping SQL
-    mapping = (
-        pl.read_database(
-            """
-        SELECT numero_du_point AS Actor_MSISDN,
-               numero_pos AS Portfolio_POS_Key,
-               1 AS Portfolio_Marker
-        FROM pos_point_relais
-        WHERE numero_pos IS NOT NULL AND TRIM(numero_pos) <> '0'
-        """,
-            conn,
+    # 2. Mapping portefeuille et types d'acteurs, depuis les fichiers ou SQLite.
+    bundle = get_offline_bundle()
+    if bundle is not None:
+        mapping_df = bundle.tables.get("pr_pos_mapping", pd.DataFrame()).copy()
+        if {"numero_du_point", "numero_pos"}.issubset(mapping_df.columns):
+            mapping_df = mapping_df.rename(columns={
+                "numero_du_point": "Actor_MSISDN",
+                "numero_pos": "Portfolio_POS_Key",
+            })[["Actor_MSISDN", "Portfolio_POS_Key"]]
+            mapping_df["Portfolio_Marker"] = 1
+        else:
+            mapping_df = pd.DataFrame(columns=["Actor_MSISDN", "Portfolio_POS_Key", "Portfolio_Marker"])
+        mapping = (
+            pl.from_pandas(mapping_df)
+            .pipe(_clean_key_columns, ["Actor_MSISDN", "Portfolio_POS_Key"])
+            .with_columns(pl.col("Portfolio_Marker").cast(pl.Int8))
+            .filter(pl.col("Portfolio_POS_Key").is_not_null() & (pl.col("Portfolio_POS_Key") != "0"))
+            .unique()
         )
-        .pipe(_clean_key_columns, ["Actor_MSISDN", "Portfolio_POS_Key"])
-        .with_columns(pl.col("Portfolio_Marker").cast(pl.Int8))
-        .unique()
-    )
+        types_df = bundle.tables.get("pr_referentiel", pd.DataFrame()).copy()
+        if {"msisdn_pr", "type_point"}.issubset(types_df.columns):
+            types_df = types_df[["msisdn_pr", "type_point"]].rename(columns={"msisdn_pr": "Actor_MSISDN"})
+        else:
+            types_df = pd.DataFrame(columns=["Actor_MSISDN", "type_point"])
+        types = pl.from_pandas(types_df).pipe(_clean_key_columns, ["Actor_MSISDN"])
+    else:
+        mapping = (
+            pl.read_database(
+                """
+            SELECT numero_du_point AS Actor_MSISDN,
+                   numero_pos AS Portfolio_POS_Key,
+                   1 AS Portfolio_Marker
+            FROM pos_point_relais
+            WHERE numero_pos IS NOT NULL AND TRIM(numero_pos) <> '0'
+            """,
+                conn,
+            )
+            .pipe(_clean_key_columns, ["Actor_MSISDN", "Portfolio_POS_Key"])
+            .with_columns(pl.col("Portfolio_Marker").cast(pl.Int8))
+            .unique()
+        )
+        types = pl.read_database(
+            "SELECT msisdn_pr AS Actor_MSISDN, type_point FROM point_relay_referentiel", conn
+        ).pipe(_clean_key_columns, ["Actor_MSISDN"])
 
     # 3. Jointure pour identifier le Portefeuille vs Hors-Portefeuille
-    types = pl.read_database(
-        "SELECT msisdn_pr AS Actor_MSISDN, type_point FROM point_relay_referentiel", conn
-    ).pipe(_clean_key_columns, ["Actor_MSISDN"])
 
     work = work.join(
         mapping,
@@ -384,7 +410,36 @@ def _empty() -> pd.DataFrame:
     )
 
 
-def _assigned_pos(segment: str, conn: sqlite3.Connection) -> pl.DataFrame:
+def _assigned_pos(segment: str, conn: Optional[sqlite3.Connection]) -> pl.DataFrame:
+    bundle = get_offline_bundle()
+    if bundle is not None:
+        if segment == "pr_caisse":
+            source = bundle.tables.get("pr_pos_mapping", pd.DataFrame()).copy()
+            left_col, right_col = "numero_du_point", "numero_pos"
+        elif segment == "commercial":
+            source = bundle.tables.get("hvc_commercial_mapping", pd.DataFrame()).copy()
+            left_col, right_col = "ccial_msisdn", "hvc_msisdn"
+        else:
+            source = bundle.tables.get("hvc_cds_assignments", pd.DataFrame()).copy()
+            cds = bundle.tables.get("cds_referentiel", pd.DataFrame()).copy()
+            if not {"cds_nom", "cds_msisdn"}.issubset(cds.columns):
+                return pl.DataFrame(schema={"Actor_MSISDN": pl.Utf8, "POS_Attribues": pl.UInt32})
+            if not {"cds_nom", "hvc_msisdn"}.issubset(source.columns):
+                return pl.DataFrame(schema={"Actor_MSISDN": pl.Utf8, "POS_Attribues": pl.UInt32})
+            source = source.merge(cds[["cds_nom", "cds_msisdn"]], on="cds_nom", how="inner")
+            left_col, right_col = "cds_msisdn", "hvc_msisdn"
+
+        if not {left_col, right_col}.issubset(source.columns):
+            return pl.DataFrame(schema={"Actor_MSISDN": pl.Utf8, "POS_Attribues": pl.UInt32})
+        source = source[[left_col, right_col]].rename(
+            columns={left_col: "Actor_MSISDN", right_col: "POS"}
+        )
+        mapping = _clean_key_columns(pl.from_pandas(source), ["Actor_MSISDN", "POS"])
+        mapping = mapping.filter(pl.col("POS").is_not_null() & (pl.col("POS") != "0"))
+        return mapping.group_by("Actor_MSISDN").agg(
+            pl.col("POS").n_unique().alias("POS_Attribues")
+        )
+
     if segment == "pr_caisse":
         mapping = _clean_key_columns(
             pl.read_database(
@@ -431,8 +486,9 @@ def compute_coverage_persistence(
     Persistence is the mean ratio of active days per touched POS over the
     selected period. It is intentionally null for a one-day period.
     """
-    own_connection = conn is None
-    connection = conn or get_connection()
+    offline_mode = get_offline_bundle() is not None
+    own_connection = conn is None and not offline_mode
+    connection = conn if conn is not None else (None if offline_mode else get_connection())
     try:
         assigned = _assigned_pos(segment, connection)
         if transactions.empty:
@@ -482,5 +538,5 @@ def compute_coverage_persistence(
             .alias("Taux_Couverture")
         ).to_pandas()
     finally:
-        if own_connection:
+        if own_connection and connection is not None:
             connection.close()
